@@ -1,0 +1,29 @@
+# Python virtual environments & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Local environment & API secrets (NEVER commit)
+.env
+.env.local
+workspace/secrets.json
+
+# Runtime job outputs, inbox uploads, and local exports
+workspace/jobs/
+workspace/inbox/
+workspace/exports/
+*.zip
+
+# Frontend vendor packages & local npm cache
+frontend/vendor/node_modules/
+.npm-cache/
+
+# Logs & OS clutter
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini

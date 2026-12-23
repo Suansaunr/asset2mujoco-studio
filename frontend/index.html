@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Asset2MuJoCo v2 · Blender Multi-Object Node Canvas</title>
+  <link rel="stylesheet" href="/styles/blender.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/vendor/node_modules/three/build/three.module.js",
+        "three/addons/": "/vendor/node_modules/three/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="app-shell">
+    <!-- ========== TOP BAR ========== -->
+    <header id="topbar">
+      <div class="topbar-left">
+        <div class="brand-badge">
+          <span class="brand-dot"></span>
+          <span>Asset2MuJoCo v2</span>
+        </div>
+        <div class="segmented" id="mode-switch">
+          <button class="seg-btn active" data-mode="canvas">◈ Node Canvas</button>
+          <button class="seg-btn" data-mode="focus">◫ 3D Focus</button>
+        </div>
+        <button id="btn-add-node" class="bl-btn" title="Add Any Node (Shift+A or Right-Click)">+ Node</button>
+        <button id="btn-add-object" class="bl-btn primary" title="Spawn a new Object branch (Tripo -> Blender) wired into MuJoCo Scene">+ Add Object</button>
+        <button id="btn-fit-view" class="bl-btn" title="Fit All Nodes (Home)">⌖ Fit</button>
+        <button id="btn-api-keys" class="bl-btn orange" title="Configure DeepSeek, Tripo v3 & Local Image Model">⚙ API Keys</button>
+      </div>
+
+      <div class="topbar-right">
+        <select id="job-select" class="bl-select" style="width:130px;" title="Current Project"></select>
+        <button id="btn-new-job" class="bl-btn">+ New</button>
+        <div class="env-pills">
+          <span class="env-pill" id="pill-ds">DS …</span>
+          <span class="env-pill" id="pill-tripo">Tripo …</span>
+          <span class="env-pill" id="pill-blender">Blender …</span>
+          <span class="env-pill" id="pill-win">Win MJ …</span>
+          <span class="env-pill" id="pill-wsl">WSL Warp …</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- ========== WORKSPACE STAGE ========== -->
+    <main id="workspace-stage">
+      <canvas id="shared-webgl-canvas"></canvas>
+
+      <!-- LAYER 1: INFINITE NODE CANVAS -->
+      <section id="canvas-layer">
+        <div id="graph-world">
+          <svg id="edge-svg"></svg>
+          <div id="nodes-container"></div>
+        </div>
+
+        <div id="canvas-hud-tl">
+          Multi-Object DAG · Plug multiple Blender nodes into 1 MuJoCo Scene · Right-Click / Shift+A: Add Node · Right-Click Wire: Disconnect
+        </div>
+
+        <div id="minimap" title="Click to jump canvas view">
+          <canvas id="minimap-canvas" width="176" height="108"></canvas>
+        </div>
+      </section>
+
+      <!-- LAYER 2: 3D FOCUS VIEWPORT -->
+      <section id="focus-layer">
+        <div id="focus-header">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <button id="btn-back-canvas" class="bl-btn orange">← Back to Node Canvas</button>
+            <div class="segmented" id="focus-layout-switch">
+              <button class="seg-btn" data-layout="single">Single</button>
+              <button class="seg-btn active" data-layout="split">Split (Preview | Scene)</button>
+              <button class="seg-btn" data-layout="quad">Quad (Ctrl+Alt+Q)</button>
+            </div>
+            <label class="check-row" id="focus-sync-wrap" style="font-size:11px;">
+              <input type="checkbox" id="chk-focus-sync" checked /> Sync Cam
+            </label>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <div class="segmented" id="focus-shading-switch">
+              <button class="seg-btn" data-shading="wire">Wire</button>
+              <button class="seg-btn" data-shading="solid">Solid</button>
+              <button class="seg-btn active" data-shading="material">Material</button>
+              <button class="seg-btn" data-shading="collision">Collision</button>
+            </div>
+            <button id="btn-focus-reset-cam" class="bl-btn">Reset Cam</button>
+          </div>
+        </div>
+
+        <div id="focus-stage">
+          <div id="focus-ui-overlay">
+            <div id="focus-overlays"></div>
+            <div id="focus-gizmo-wrap" title="Click Axis (1/3/7)">
+              <svg id="focus-gizmo-svg" viewBox="-42 -42 84 84"></svg>
+            </div>
+            <div id="focus-transport">
+              <button id="ft-play" class="bl-btn orange xs">⏸ Pause</button>
+              <button id="ft-step" class="bl-btn xs">Step</button>
+              <button id="ft-drop" class="bl-btn xs">↺ Drop</button>
+              <button id="ft-tilt" class="bl-btn xs">↻ Tilt</button>
+              <button id="ft-push" class="bl-btn xs">⚡ Push</button>
+              <span id="ft-readout" style="font-family:var(--font-mono);font-size:10.5px;color:#ccc;padding-left:6px;border-left:1px solid #3c3c3c;">—</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RENDER LIGHTBOX -->
+      <div id="render-overlay">
+        <img id="render-overlay-img" alt="Rendered Preview" />
+        <div style="display:flex;align-items:center;gap:10px;font-family:var(--font-mono);font-size:11.5px;color:#bbb;">
+          <span id="render-overlay-label">Blender 5.2 Render</span>
+          <button id="btn-close-render" class="bl-btn orange">Close Preview</button>
+        </div>
+      </div>
+    </main>
+
+    <!-- ========== BOTTOM INFO CONSOLE ========== -->
+    <footer id="console-bar">
+      <div id="status-strip" title="Click to toggle Info Console">
+        <span id="status-last-log">Ready · Asset2MuJoCo v2 Multi-Object DAG</span>
+        <span style="font-family:var(--font-mono);font-size:10.5px;">Shift+A: Add Node · Home: Fit · Ctrl+V: Paste Image · Del: Remove Node ▲</span>
+      </div>
+      <div id="console-drawer"></div>
+    </footer>
+  </div>
+
+  <!-- RIGHT-CLICK / SHIFT+A MENU -->
+  <div id="ctx-menu">
+    <div class="ctx-title">Add Workflow Node</div>
+    <button class="ctx-item" data-add="prompt_opt"><span class="ctx-swatch" style="background:var(--hdr-prompt);"></span>01 · DeepSeek Prompt Optimizer</button>
+    <button class="ctx-item" data-add="image_gen"><span class="ctx-swatch" style="background:var(--hdr-image);"></span>02 · Image Source (Banana / Local)</button>
+    <button class="ctx-item" data-add="tripo_mesh"><span class="ctx-swatch" style="background:var(--hdr-tripo);"></span>03 · Tripo 3D / Local .glb</button>
+    <button class="ctx-item" data-add="blender_process"><span class="ctx-swatch" style="background:var(--hdr-blender);"></span>04 · Blender 5.2 + CoACD</button>
+    <button class="ctx-item" data-add="mujoco_sim"><span class="ctx-swatch" style="background:var(--hdr-mujoco);"></span>05 · MuJoCo Scene (Multi-Object)</button>
+    <button class="ctx-item" data-add="dual_export"><span class="ctx-swatch" style="background:var(--hdr-export);"></span>06 · Dual-Side Export</button>
+  </div>
+
+  <!-- API KEYS & LOCAL MODEL SETTINGS MODAL -->
+  <div id="modal-backdrop">
+    <div class="bl-modal">
+      <div class="bl-modal-head">
+        <span>⚙ API Keys &amp; Local Model Settings (Stored locally in workspace/secrets.json)</span>
+        <button id="btn-close-modal" class="node-icon-btn">×</button>
+      </div>
+      <div class="bl-modal-body">
+        <div class="modal-sec">
+          <div class="modal-sec-title"><span>1. DeepSeek / OpenAI-Compatible LLM (Prompt Optimizer)</span><span id="st-llm" class="env-pill">—</span></div>
+          <div class="n-row"><span class="n-label">API Key</span><input id="sec-llm-key" class="bl-input" type="password" placeholder="sk-..." /></div>
+          <div class="n-row"><span class="n-label">Base URL</span><input id="sec-llm-url" class="bl-input" placeholder="https://api.deepseek.com/v1" /></div>
+          <div class="n-row"><span class="n-label">Model</span><input id="sec-llm-model" class="bl-input" placeholder="deepseek-chat" /></div>
+        </div>
+
+        <div class="modal-sec">
+          <div class="modal-sec-title"><span>2. Tripo3D Official API v3 (Image → 3D GLB)</span><span id="st-tripo" class="env-pill">—</span></div>
+          <div class="n-row"><span class="n-label">API Key</span><input id="sec-tripo-key" class="bl-input" type="password" placeholder="tsk_..." /></div>
+          <div class="n-row"><span class="n-label">Base URL</span><input id="sec-tripo-url" class="bl-input" placeholder="https://openapi.tripo3d.ai/v3" /></div>
+          <div class="n-row"><span class="n-label">Model</span><input id="sec-tripo-model" class="bl-input" placeholder="v3.1-20260211" /></div>
+        </div>
+
+        <div class="modal-sec">
+          <div class="modal-sec-title"><span>3. Local Image Generation (VRAM-Safe for RTX 4060 8GB)</span></div>
+          <div class="n-row"><span class="n-label">Diffusers</span><input id="sec-diffusers" class="bl-input" placeholder="stabilityai/sdxl-turbo or local folder path" /></div>
+          <div class="n-row"><span class="n-label">ComfyUI URL</span><input id="sec-comfy-url" class="bl-input" placeholder="http://127.0.0.1:8188" /></div>
+          <div class="n-row"><span class="n-label">Comfy Ckpt</span><input id="sec-comfy-ckpt" class="bl-input" placeholder="(blank = auto-detect first installed checkpoint)" /></div>
+          <div class="n-row"><span class="n-label">OpenAI Img</span><input id="sec-oai-url" class="bl-input" placeholder="http://127.0.0.1:8000/v1" /></div>
+          <div class="n-row"><span class="n-label">Img Model</span><input id="sec-oai-model" class="bl-input" placeholder="flux-schnell" /></div>
+        </div>
+      </div>
+      <div class="bl-modal-foot">
+        <button id="btn-cancel-modal" class="bl-btn">Cancel</button>
+        <button id="btn-save-modal" class="bl-btn orange">Save Locally</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
