@@ -21,6 +21,8 @@ const state = {
   nodeCounter: 20,
   saveTimer: null,
   ctxPos: { x: 420, y: 220 },
+  dagRunning: false,
+  fetchedLlmModels: [],
 };
 
 const renderer = new UnifiedStudioRenderer(
@@ -97,12 +99,12 @@ function scheduleSaveGraph() {
 function defaultGraphSpec() {
   return {
     nodes: [
-      { id: "n_prompt_1", type: "prompt_opt", x: 20, y: 120, width: 270, data: { title: "01 · Prompt 优化 (DeepSeek)" } },
-      { id: "n_img_1", type: "image_gen", x: 335, y: 95, width: 278, data: { title: "02 · 生图 (Banana / 本地)", mode: "banana_manual" } },
-      { id: "n_tripo_1", type: "tripo_mesh", x: 658, y: 125, width: 252, data: { title: "03 · Tripo 3D", mode: "demo_preset", preset: "ceramic_mug" } },
-      { id: "n_bl_1", type: "blender_process", x: 955, y: 45, width: 336, data: { title: "04 · Blender 5.2 (杯子)", shading: "material" } },
-      { id: "n_mj_1", type: "mujoco_sim", x: 1345, y: 20, width: 356, data: { title: "05 · MuJoCo 场景预览", engine: "win", nworld: 1, autostart: true, objProps: {} } },
-      { id: "n_exp_1", type: "dual_export", x: 1755, y: 145, width: 272, data: { title: "06 · 双侧导出" } },
+      { id: "n_prompt_1", type: "prompt_opt", x: 20, y: 110, width: 326, data: { title: "01 · 提示词优化 / 场景拆解" } },
+      { id: "n_img_1", type: "image_gen", x: 392, y: 80, width: 332, data: { title: "02 · 文生图 & 图生图", mode: "cloud_api" } },
+      { id: "n_tripo_1", type: "tripo_mesh", x: 770, y: 115, width: 296, data: { title: "03 · Tripo 3D", mode: "demo_preset", preset: "ceramic_mug" } },
+      { id: "n_bl_1", type: "blender_process", x: 1112, y: 40, width: 356, data: { title: "04 · Blender 5.2 (杯子)", shading: "material" } },
+      { id: "n_mj_1", type: "mujoco_sim", x: 1516, y: 18, width: 382, data: { title: "05 · MuJoCo 场景预览", engine: "win", nworld: 1, autostart: true, objProps: {} } },
+      { id: "n_exp_1", type: "dual_export", x: 1948, y: 140, width: 300, data: { title: "06 · 双侧导出" } },
     ],
     edges: [
       { fromNode: "n_prompt_1", fromPort: "prompt", toNode: "n_img_1", toPort: "prompt", dtype: "prompt" },
@@ -221,18 +223,24 @@ async function cascadeFromNode(nodeId) {
   }
 }
 
-// ---------- Node Shell ----------
-function makeNodeShell(spec, title, inSock, outSock) {
+// ---------- Node Shell (Supports Single or Multi Input Sockets + Live DAG Status Chip) ----------
+function makeNodeShell(spec, title, inSocks, outSock) {
   const el = document.createElement("div");
   el.className = "bl-node";
   el.dataset.id = spec.id;
   el.dataset.type = spec.type;
 
-  const inHtml = inSock
-    ? `<div class="socket-wrap"><span class="socket-dot in ${inSock.multi ? "multi" : ""}" data-port="${inSock.port}" data-dtype="${inSock.dtype}" title="Input: ${inSock.label} (dbl-click to disconnect)"></span><span>${inSock.label}</span></div>`
+  const inList = Array.isArray(inSocks) ? inSocks : inSocks ? [inSocks] : [];
+  const inHtml = inList.length
+    ? `<div class="sockets-col">${inList
+        .map(
+          (s) =>
+            `<div class="socket-wrap"><span class="socket-dot in ${s.multi ? "multi" : ""}" data-port="${s.port}" data-dtype="${s.dtype}" title="输入端口: ${s.label}（双击断开）"></span><span>${s.label}</span></div>`
+        )
+        .join("")}</div>`
     : `<div></div>`;
   const outHtml = outSock
-    ? `<div class="socket-wrap"><span>${outSock.label}</span><span class="socket-dot out" data-port="${outSock.port}" data-dtype="${outSock.dtype}" title="Drag to wire: ${outSock.label}"></span></div>`
+    ? `<div class="socket-wrap"><span>${outSock.label}</span><span class="socket-dot out" data-port="${outSock.port}" data-dtype="${outSock.dtype}" title="拖拽连线: ${outSock.label}"></span></div>`
     : `<div></div>`;
 
   el.innerHTML = `
@@ -242,13 +250,50 @@ function makeNodeShell(spec, title, inSock, outSock) {
         <span class="node-title">${title}</span>
       </div>
       <div class="node-hdr-actions">
-        <button class="node-icon-btn btn-collapse" title="Collapse/Expand">▾</button>
-        <button class="node-icon-btn btn-del" title="Remove Node">×</button>
+        <span class="dag-chip"></span>
+        <button class="node-icon-btn btn-collapse" title="收起 / 展开">▾</button>
+        <button class="node-icon-btn btn-del" title="删除节点">×</button>
       </div>
     </div>
     <div class="node-sockets">${inHtml}${outHtml}</div>
     <div class="node-body"></div>
   `;
+
+  el._setDagStatus = (status, pool, elapsedMs, detail) => {
+    const chip = el.querySelector(".dag-chip");
+    const dot = el.querySelector(".node-status-dot");
+    el.classList.remove("running", "dag-cached", "dag-failed");
+    if (!status) {
+      chip.className = "dag-chip";
+      chip.textContent = "";
+      return;
+    }
+    const poolTag = pool ? `[${pool.toUpperCase()}] ` : "";
+    const secStr = typeof elapsedMs === "number" ? ` ${(elapsedMs / 1000).toFixed(1)}s` : "";
+    chip.className = `dag-chip visible ${status}`;
+    chip.title = detail || "";
+    if (status === "queued") {
+      chip.textContent = `${poolTag}排队中`;
+      dot.className = "node-status-dot dirty";
+    } else if (status === "running") {
+      chip.textContent = `${poolTag}运行中`;
+      el.classList.add("running");
+      dot.className = "node-status-dot live";
+    } else if (status === "cached") {
+      chip.textContent = `⚡ 缓存命中`;
+      el.classList.add("dag-cached");
+      dot.className = "node-status-dot done";
+    } else if (status === "done") {
+      chip.textContent = `${poolTag}✓${secStr}`;
+      dot.className = "node-status-dot done";
+    } else if (status === "failed") {
+      chip.textContent = `✗ 失败`;
+      el.classList.add("dag-failed");
+      dot.className = "node-status-dot";
+    } else {
+      chip.textContent = `跳过`;
+    }
+  };
 
   el.querySelector(".btn-collapse").addEventListener("click", (e) => {
     e.stopPropagation();
@@ -272,68 +317,202 @@ function makeNodeShell(spec, title, inSock, outSock) {
 function buildNodeElement(spec) {
   const st = state.nodesState[spec.id] || {};
 
-  // ===== 01 · DEEPSEEK PROMPT OPTIMIZER =====
+  // ===== 01 · PROMPT OPTIMIZER & MULTI-OBJECT SCENE DECOMPOSER =====
   if (spec.type === "prompt_opt") {
-    const el = makeNodeShell(spec, spec.data.title || "01 · Prompt 优化 (DeepSeek)", null, { port: "prompt", dtype: "prompt", label: "Prompt" });
+    const initMode = st.mode || spec.data.mode || "single";
+    const el = makeNodeShell(spec, spec.data.title || "01 · 提示词优化 / 场景拆解", null, { port: "prompt", dtype: "prompt", label: "Prompt" });
     const body = el.querySelector(".node-body");
     body.innerHTML = `
-      <input class="bl-input inp-idea" placeholder="输入中文想法，例如：带防滑纹路的机械夹爪..." value="${(st.idea || "").replace(/"/g, "&quot;")}" />
-      <div style="display:flex;gap:10px;">
-        <label class="check-row"><input type="checkbox" class="chk-mv" ${st.multiview ? "checked" : ""} /> 4 视图</label>
-        <label class="check-row"><input type="checkbox" class="chk-alpha" checked /> 透明/白底</label>
+      <div class="segmented p-mode-seg" style="width:100%;">
+        <button class="seg-btn ${initMode === "single" ? "active" : ""}" data-pm="single" style="flex:1;">单物体优化</button>
+        <button class="seg-btn ${initMode === "scene" ? "active" : ""}" data-pm="scene" style="flex:1;">场景拆解 (并发)</button>
       </div>
-      <button class="bl-btn orange full btn-opt">✨ DeepSeek 优化提示词</button>
-      <textarea class="bl-textarea txt-pos" placeholder="优化后的英文 Positive Prompt（可直接编辑）...">${st.positive_prompt || ""}</textarea>
-      <input class="bl-input inp-neg" placeholder="Negative Prompt..." value="${(st.negative_prompt || "").replace(/"/g, "&quot;")}" />
+
+      <div class="n-row">
+        <span class="n-label">当前模型</span>
+        <select class="bl-select sel-p-model" title="可直接切换当前厂商的对话/推理模型"></select>
+      </div>
+
+      <!-- Single-Object Mode -->
+      <div class="p-single-wrap" style="display:${initMode === "single" ? "flex" : "none"};flex-direction:column;gap:7px;">
+        <input class="bl-input inp-idea" placeholder="输入中文想法，如：橙白釉面陶瓷马克杯，带C形把手..." value="${(st.idea || "").replace(/"/g, "&quot;")}" />
+        <div style="display:flex;gap:12px;">
+          <label class="check-row"><input type="checkbox" class="chk-mv" ${st.multiview ? "checked" : ""} /> 4 视图</label>
+          <label class="check-row"><input type="checkbox" class="chk-alpha" checked /> 透明/白底</label>
+        </div>
+        <button class="bl-btn orange full btn-opt">✨ AI 优化提示词 (Qwen / DS)</button>
+        <textarea class="bl-textarea txt-pos" placeholder="优化后的英文 Positive Prompt（可直接编辑）...">${st.positive_prompt || ""}</textarea>
+        <input class="bl-input inp-neg" placeholder="Negative Prompt..." value="${(st.negative_prompt || "").replace(/"/g, "&quot;")}" />
+      </div>
+
+      <!-- Scene Multi-Object Decompose & Fan-Out Mode -->
+      <div class="p-scene-wrap" style="display:${initMode === "scene" ? "flex" : "none"};flex-direction:column;gap:7px;">
+        <div style="display:flex;gap:6px;">
+          <input class="bl-input inp-scene-idea" style="flex:1;" placeholder="输入场景，如：机械臂桌面抓取测试台" value="${(st.idea || "机械臂桌面抓取测试台").replace(/"/g, "&quot;")}" />
+          <select class="bl-select sel-scene-cnt" style="width:74px;" title="拆解物体数量">
+            <option value="2">2 个</option>
+            <option value="3" selected>3 个</option>
+            <option value="4">4 个</option>
+            <option value="5">5 个</option>
+          </select>
+        </div>
+        <div class="n-btn-row">
+          <button class="bl-btn orange btn-decomp-ai">✨ AI 拆解场景</button>
+          <button class="bl-btn btn-decomp-demo" title="零费用生成 3 个示例刚体清单，立即测试 DAG 动态并发">🎲 示例拆解 (0费用)</button>
+        </div>
+        <div class="scene-items-list"></div>
+        <div class="fanout-panel">
+          <div style="font-size:11.5px;font-weight:600;color:#a5c7ff;">动态并发展开 (Fan-Out → Barrier 汇聚)</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+            <select class="bl-select sel-fo-img" title="并发各分支使用的生图引擎">
+              <option value="demo_mock">生图: 示例图 (0费用)</option>
+              <option value="cloud_api">生图: 云端 API (Qwen/豆包)</option>
+              <option value="comfyui">生图: 本地 ComfyUI</option>
+            </select>
+            <select class="bl-select sel-fo-3d" title="并发各分支使用的 3D 引擎">
+              <option value="demo_preset">3D: 凹面预设 (0费用)</option>
+              <option value="tripo_v3">3D: Tripo v3 (计费)</option>
+            </select>
+          </div>
+          <button class="bl-btn green full btn-run-fanout">🚀 动态并发展开 → 汇聚进 MuJoCo</button>
+        </div>
+      </div>
+
       <div class="n-badge-box note-box" style="display:${st.notes ? "block" : "none"};">${st.notes || ""}</div>
     `;
 
+    const singleWrap = body.querySelector(".p-single-wrap");
+    const sceneWrap = body.querySelector(".p-scene-wrap");
+    const selPModel = body.querySelector(".sel-p-model");
     const inpIdea = body.querySelector(".inp-idea");
+
+    const syncPromptModels = () => {
+      const provId = state.secrets?.llm_provider || "dashscope_qwen";
+      const preset = (state.env?.provider_presets?.llm || []).find((x) => x.id === provId);
+      const curDefault = state.secrets?.llm_model || preset?.model || "deepseek-chat";
+      const list = Array.from(new Set([
+        ...(state.fetchedLlmModels || []),
+        ...(preset?.models || []),
+        curDefault,
+      ].filter(Boolean)));
+      const prevVal = spec.data.model || selPModel.value || curDefault;
+      selPModel.innerHTML = list.map((m) => `<option value="${m}" ${m === prevVal ? "selected" : ""}>${m}</option>`).join("");
+      if (!list.includes(prevVal) && list.length) selPModel.value = curDefault;
+    };
+    selPModel.addEventListener("change", () => {
+      spec.data.model = selPModel.value;
+      scheduleSaveGraph();
+    });
+    el._syncModels = syncPromptModels;
+    syncPromptModels();
+    const inpSceneIdea = body.querySelector(".inp-scene-idea");
     const txtPos = body.querySelector(".txt-pos");
     const inpNeg = body.querySelector(".inp-neg");
     const noteBox = body.querySelector(".note-box");
+    const listEl = body.querySelector(".scene-items-list");
+
+    let curMode = initMode;
+    let sceneItems = Array.isArray(st.scene_items) ? st.scene_items : [];
+
+    const renderSceneList = () => {
+      if (!sceneItems.length) {
+        listEl.innerHTML = `<div style="font-size:11.5px;color:#8c95a6;text-align:center;padding:12px 6px;">点击上方「AI 拆解」或「示例拆解 (0费用)」生成可并发的物体清单</div>`;
+        return;
+      }
+      listEl.innerHTML = "";
+      sceneItems.forEach((item, idx) => {
+        const card = document.createElement("div");
+        card.className = "scene-item-card";
+        card.innerHTML = `
+          <div class="scene-item-head">
+            <label class="check-row" style="font-weight:600;">
+              <input type="checkbox" class="si-chk" ${item.enabled !== false ? "checked" : ""} />
+              <span>${item.name || item.id}</span>
+            </label>
+            <span class="scene-item-meta">${Number(item.suggested_height_m || 0.14).toFixed(2)}m · ${item.fixed ? "固定底座" : `${Number(item.suggested_mass_kg || 0.35).toFixed(2)}kg`}</span>
+          </div>
+          <textarea class="scene-item-prompt">${item.positive_prompt || ""}</textarea>
+        `;
+        card.querySelector(".si-chk").addEventListener("change", (e) => {
+          sceneItems[idx].enabled = e.target.checked;
+          persistPromptState();
+        });
+        card.querySelector(".scene-item-prompt").addEventListener("input", (e) => {
+          sceneItems[idx].positive_prompt = e.target.value;
+        });
+        card.querySelector(".scene-item-prompt").addEventListener("blur", () => persistPromptState());
+        listEl.appendChild(card);
+      });
+    };
+
+    const persistPromptState = () => {
+      const payload = {
+        ...(state.nodesState[spec.id] || {}),
+        kind: "prompt",
+        mode: curMode,
+        idea: curMode === "scene" ? inpSceneIdea.value : inpIdea.value,
+        positive_prompt: txtPos.value,
+        negative_prompt: inpNeg.value,
+        multiview: body.querySelector(".chk-mv").checked,
+        scene_items: sceneItems,
+      };
+      state.nodesState[spec.id] = payload;
+      if (state.jobId) API.savePrompt(state.jobId, spec.id, payload).catch(() => {});
+    };
 
     const pushDownstream = () => {
       state.nodesState[spec.id] = {
         ...(state.nodesState[spec.id] || {}),
         kind: "prompt",
-        idea: inpIdea.value,
+        mode: curMode,
+        idea: curMode === "scene" ? inpSceneIdea.value : inpIdea.value,
         positive_prompt: txtPos.value,
         negative_prompt: inpNeg.value,
         multiview: body.querySelector(".chk-mv").checked,
+        scene_items: sceneItems,
       };
       for (const e of graph.getOutgoing(spec.id)) {
         graph.nodes.get(e.toNode)?.el._syncUpstreamPrompt?.();
       }
     };
 
+    body.querySelectorAll(".p-mode-seg .seg-btn").forEach((b) => {
+      b.addEventListener("click", () => {
+        curMode = b.dataset.pm;
+        spec.data.mode = curMode;
+        body.querySelectorAll(".p-mode-seg .seg-btn").forEach((x) => x.classList.toggle("active", x === b));
+        singleWrap.style.display = curMode === "single" ? "flex" : "none";
+        sceneWrap.style.display = curMode === "scene" ? "flex" : "none";
+        if (curMode === "scene") renderSceneList();
+        graph.redrawEdges();
+        scheduleSaveGraph();
+      });
+    });
+
     txtPos.addEventListener("input", pushDownstream);
     inpNeg.addEventListener("input", pushDownstream);
-    txtPos.addEventListener("blur", () => {
-      if (state.jobId) API.savePrompt(state.jobId, spec.id, state.nodesState[spec.id]).catch(() => {});
-    });
+    txtPos.addEventListener("blur", persistPromptState);
 
     body.querySelector(".btn-opt").addEventListener("click", async () => {
       const idea = inpIdea.value.trim();
       if (!idea) { appendLog({ level: "warn", message: "请先输入你想生成的物体描述。" }); return; }
       const btn = body.querySelector(".btn-opt");
       btn.disabled = true;
-      btn.textContent = "⏳ DeepSeek 优化中...";
+      btn.textContent = "⏳ AI 优化提示词中...";
       el.classList.add("running");
       try {
         const res = await API.optimizePrompt(state.jobId, spec.id, {
           idea,
           multiview: body.querySelector(".chk-mv").checked,
           transparent_bg: body.querySelector(".chk-alpha").checked,
+          model: selPModel.value || null,
         });
         state.nodesState[spec.id] = res;
         txtPos.value = res.positive_prompt || "";
         inpNeg.value = res.negative_prompt || "";
-        if (res.notes) {
-          noteBox.style.display = "block";
-          noteBox.className = "n-badge-box ok note-box";
-          noteBox.textContent = res.notes;
-        }
+        noteBox.style.display = "block";
+        noteBox.className = "n-badge-box ok note-box";
+        noteBox.textContent = `${res.notes || "优化完成"}（建议高度 ${res.suggested_height_m}m · ${res.latency_ms || 0}ms）`;
         el.querySelector(".node-status-dot").className = "node-status-dot done";
         pushDownstream();
       } catch (err) {
@@ -343,71 +522,217 @@ function buildNodeElement(spec) {
         if (err.message.includes("API Key")) openSecretsModal();
       } finally {
         btn.disabled = false;
-        btn.textContent = "✨ DeepSeek 优化提示词";
+        btn.textContent = "✨ AI 优化提示词 (Qwen / DS)";
         el.classList.remove("running");
       }
     });
 
+    const runDecompose = async (demo) => {
+      const idea = inpSceneIdea.value.trim() || "机械臂桌面抓取测试台";
+      const cnt = parseInt(body.querySelector(".sel-scene-cnt").value, 10) || 3;
+      const btn = body.querySelector(demo ? ".btn-decomp-demo" : ".btn-decomp-ai");
+      const origTxt = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "⏳ 拆解中...";
+      el.classList.add("running");
+      try {
+        const res = await API.decomposePrompt(state.jobId, spec.id, {
+          scene_idea: idea,
+          max_objects: cnt,
+          demo,
+          model: selPModel.value || null,
+        });
+        state.nodesState[spec.id] = res;
+        sceneItems = res.scene_items || [];
+        renderSceneList();
+        noteBox.style.display = "block";
+        noteBox.className = "n-badge-box ok note-box";
+        noteBox.textContent = res.notes || res.scene_summary || `已拆解 ${sceneItems.length} 个物体`;
+        el.querySelector(".node-status-dot").className = "node-status-dot done";
+        graph.redrawEdges();
+      } catch (err) {
+        noteBox.style.display = "block";
+        noteBox.className = "n-badge-box err note-box";
+        noteBox.textContent = err.message;
+        if (err.message.includes("API Key")) openSecretsModal();
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origTxt;
+        el.classList.remove("running");
+      }
+    };
+    body.querySelector(".btn-decomp-ai").addEventListener("click", () => runDecompose(false));
+    body.querySelector(".btn-decomp-demo").addEventListener("click", () => runDecompose(true));
+
+    body.querySelector(".btn-run-fanout").addEventListener("click", async () => {
+      if (!state.jobId) return;
+      if (!sceneItems.length) {
+        await runDecompose(true);
+      }
+      const imgMode = body.querySelector(".sel-fo-img").value;
+      const meshMode = body.querySelector(".sel-fo-3d").value;
+      const enabledCnt = sceneItems.filter((x) => x.enabled !== false).length;
+      if (!enabledCnt) { appendLog({ level: "warn", message: "请至少勾选 1 个要生成的物体。" }); return; }
+      if (meshMode === "tripo_v3" && !confirm(`即将并行向 Tripo3D v3 提交 ${enabledCnt} 个计费任务（已命中缓存的物体会自动跳过）。确认继续？`)) {
+        return;
+      }
+
+      const btn = body.querySelector(".btn-run-fanout");
+      btn.disabled = true;
+      btn.textContent = `⏳ 正在并发生成 ${enabledCnt} 个物体...`;
+      try {
+        const res = await API.runSceneFanout(state.jobId, {
+          prompt_node_id: spec.id,
+          items: sceneItems,
+          image_mode: imgMode,
+          mesh_mode: meshMode,
+          barrier_policy: $("#dag-barrier-policy")?.value || "skip_failed",
+          force_rerun: $("#dag-force-rerun")?.checked || false,
+        });
+        noteBox.style.display = "block";
+        noteBox.className = "n-badge-box ok note-box";
+        noteBox.textContent = `✅ 并发展开完成：成功 ${res.succeeded} 个，缓存跳过 ${res.cached_branches} 个，耗时 ${(res.total_ms / 1000).toFixed(1)}s`;
+      } catch (err) {
+        noteBox.style.display = "block";
+        noteBox.className = "n-badge-box err note-box";
+        noteBox.textContent = err.message;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "🚀 动态并发展开 → 汇聚进 MuJoCo";
+      }
+    });
+
+    renderSceneList();
     el._refresh = (nst) => {
       if (!nst) return;
-      if (nst.positive_prompt) el.querySelector(".node-status-dot").className = "node-status-dot done";
+      if (Array.isArray(nst.scene_items)) {
+        sceneItems = nst.scene_items;
+        renderSceneList();
+      }
+      if (nst.positive_prompt || (nst.scene_items && nst.scene_items.length)) {
+        el.querySelector(".node-status-dot").className = "node-status-dot done";
+      }
     };
     return el;
   }
 
-  // ===== 02 · MULTI-SOURCE IMAGE NODE =====
+  // ===== 02 · MULTI-SOURCE IMAGE NODE (CLOUD QWEN/SEEDREAM/GEMINI + T2I & I2I + BANANA + HISTORY) =====
   if (spec.type === "image_gen") {
-    const mode = spec.data.mode || "banana_manual";
+    const mode = spec.data.mode || "cloud_api";
+    const initTask = spec.data.task || "t2i";
     const el = makeNodeShell(
       spec,
-      spec.data.title || "02 · 生图 (Banana / 本地)",
-      { port: "prompt", dtype: "prompt", label: "Prompt" },
+      spec.data.title || "02 · 文生图 & 图生图",
+      [
+        { port: "prompt", dtype: "prompt", label: "Prompt" },
+        { port: "ref_image", dtype: "image", label: "Ref Image (图生图)" },
+      ],
       { port: "image", dtype: "image", label: "Image" }
     );
     const body = el.querySelector(".node-body");
+    const i2iPresets = state.env?.i2i_presets || [];
+    const i2iOpts = [`<option value="">自定义编辑指令</option>`]
+      .concat(i2iPresets.map((p) => `<option value="${p.id}">${p.label}</option>`))
+      .join("");
+
     body.innerHTML = `
       <div class="n-row">
-        <span class="n-label">生图来源</span>
+        <span class="n-label">生图后端</span>
         <select class="bl-select sel-mode">
-          <option value="banana_manual" ${mode === "banana_manual" ? "selected" : ""}>Banana 3 手动 (复制+Ctrl+V)</option>
-          <option value="local_diffusers" ${mode === "local_diffusers" ? "selected" : ""}>本地模型 (Diffusers 子进程)</option>
+          <option value="cloud_api" ${mode === "cloud_api" || mode === "dashscope_qwen" ? "selected" : ""}>云端 API (当前设置: 百炼 Qwen / 豆包)</option>
+          <option value="banana_manual" ${mode === "banana_manual" ? "selected" : ""}>Banana 3 手动 (复制 + Ctrl+V)</option>
+          <option value="demo_mock" ${mode === "demo_mock" ? "selected" : ""}>示例预览图 (0费用测并发)</option>
           <option value="comfyui" ${mode === "comfyui" ? "selected" : ""}>本地 ComfyUI API (:8188)</option>
-          <option value="openai_image" ${mode === "openai_image" ? "selected" : ""}>本地 OpenAI 兼容生图 API</option>
+          <option value="local_diffusers" ${mode === "local_diffusers" ? "selected" : ""}>本地 Diffusers 子进程 (8GB安全)</option>
         </select>
       </div>
 
-      <div class="node-img-box" title="点击上传，或选中后 Ctrl+V 直接粘贴图片">
+      <div class="segmented img-task-seg" style="width:100%;display:${mode === "banana_manual" ? "none" : "inline-flex"};">
+        <button class="seg-btn ${initTask === "t2i" ? "active" : ""}" data-tk="t2i" style="flex:1;">文生图 (T2I)</button>
+        <button class="seg-btn ${initTask === "i2i" ? "active" : ""}" data-tk="i2i" style="flex:1;">图生图 / 重绘 (I2I)</button>
+      </div>
+
+      <!-- Main Output Image Preview -->
+      <div class="node-img-box" title="点击上传本地图片，或选中此节点后按 Ctrl+V 直接粘贴">
         <img class="img-prev" style="display:none;" alt="Preview" />
-        <div class="node-img-placeholder"><b>Ctrl+V</b> 粘贴 Banana 3 图片<br/>点击上传 / 扔进 <code>workspace/inbox/</code></div>
+        <div class="node-img-placeholder"><b>Ctrl+V</b> 粘贴图片 · 点击上传<br/>或点击下方按钮调用云端 API 生成</div>
         <input type="file" class="img-file" accept="image/*" hidden />
       </div>
 
+      <!-- Candidate History Strip -->
+      <div class="hist-strip" style="display:none;"></div>
+
+      <!-- I2I Reference Image Panel -->
+      <div class="i2i-panel" style="display:none;flex-direction:column;gap:6px;">
+        <div class="ref-img-strip">
+          <img class="ref-thumb" alt="Ref" style="display:none;" />
+          <div style="flex:1;min-width:0;">
+            <div class="ref-status" style="font-size:11.5px;color:#cfd6e3;font-weight:600;">参考底图（图生图输入）</div>
+            <div style="font-size:10.5px;color:#8e97a8;">可上传底图，或直接将上游图片连入 Ref Image 口</div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:4px;">
+            <button class="bl-btn xs btn-up-ref">传底图</button>
+            <button class="bl-btn xs btn-clr-ref" style="display:none;">清空</button>
+          </div>
+          <input type="file" class="ref-file" accept="image/*" hidden />
+        </div>
+        <div class="n-row">
+          <span class="n-label">重绘预设</span>
+          <select class="bl-select sel-i2i-preset">${i2iOpts}</select>
+        </div>
+        <div class="n-row">
+          <span class="n-label">重绘幅度</span>
+          <div class="sc-strength"></div>
+        </div>
+      </div>
+
+      <!-- Banana Manual Controls -->
       <div class="mode-banana">
-        <div class="n-badge-box upstream-p" style="max-height:54px;overflow-y:auto;">(连入 01 Prompt 节点后自动显示)</div>
-        <div class="n-btn-row" style="margin-top:5px;">
+        <div class="n-badge-box upstream-p" style="max-height:58px;overflow-y:auto;">(连入 01 Prompt 节点后自动显示)</div>
+        <div class="n-btn-row" style="margin-top:6px;">
           <button class="bl-btn orange xs btn-copy-up">复制上游 Prompt</button>
           <button class="bl-btn xs btn-up-img">本地选图</button>
         </div>
       </div>
 
-      <div class="mode-local" style="display:none;flex-direction:column;gap:5px;">
-        <input class="bl-input inp-model" placeholder="模型路径/名称 (留空用设置默认值)" value="${spec.data.model || ""}" />
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;">
-          <input class="bl-input inp-steps" type="number" value="${spec.data.steps || 4}" title="Inference Steps" placeholder="Steps" />
-          <input class="bl-input inp-size" type="number" value="${spec.data.size || 768}" step="128" title="Resolution" placeholder="Size" />
+      <!-- Cloud / Local Generation Controls -->
+      <div class="mode-gen" style="display:none;flex-direction:column;gap:6px;">
+        <div class="n-badge-box upstream-p-gen" style="max-height:50px;overflow-y:auto;font-size:11px;">(将自动读取上游 01 Prompt)</div>
+        <div class="local-extra" style="display:none;grid-template-columns:1fr 78px 82px;gap:5px;">
+          <input class="bl-input inp-model" placeholder="模型覆盖 (可留空)" value="${spec.data.model || ""}" />
+          <input class="bl-input inp-steps" type="number" value="${spec.data.steps || 8}" title="Steps" placeholder="步数" />
+          <input class="bl-input inp-size" type="number" value="${spec.data.size || 1024}" step="128" title="Resolution" placeholder="尺寸" />
         </div>
-        <button class="bl-btn green full btn-gen-local">▶ 本地生图 (完后释放显存)</button>
+        <button class="bl-btn green full btn-gen-img">✨ 立即生成图片</button>
       </div>
 
-      <label class="check-row"><input type="checkbox" class="chk-crop" checked /> 自动裁切居中补正方形 (提升 Tripo 效果)</label>
+      <label class="check-row"><input type="checkbox" class="chk-crop" checked /> 自动去白边居中补方（大幅提升 Tripo 3D 质量）</label>
     `;
 
     const selMode = body.querySelector(".sel-mode");
+    const taskSeg = body.querySelector(".img-task-seg");
     const boxBanana = body.querySelector(".mode-banana");
-    const boxLocal = body.querySelector(".mode-local");
+    const boxGen = body.querySelector(".mode-gen");
+    const localExtra = body.querySelector(".local-extra");
+    const i2iPanel = body.querySelector(".i2i-panel");
     const upPromptBox = body.querySelector(".upstream-p");
+    const upPromptGen = body.querySelector(".upstream-p-gen");
     const fileInp = body.querySelector(".img-file");
+    const refInp = body.querySelector(".ref-file");
     const chkCrop = body.querySelector(".chk-crop");
+    const histStrip = body.querySelector(".hist-strip");
+    const btnGen = body.querySelector(".btn-gen-img");
+
+    let curTask = initTask;
+    const scStrength = createScrubber(body.querySelector(".sc-strength"), {
+      min: 0.15, max: 0.95, step: 0.05, value: spec.data.strength ?? 0.58, unit: "denoise", decimals: 2,
+      onChange: (v) => { spec.data.strength = v; },
+    });
+
+    body.querySelector(".sel-i2i-preset").addEventListener("change", (e) => {
+      const found = i2iPresets.find((p) => p.id === e.target.value);
+      if (found) scStrength.setValue(found.strength);
+    });
 
     const getUpstreamPrompt = () => {
       const inc = graph.getIncoming(spec.id, "prompt");
@@ -419,15 +744,42 @@ function buildNodeElement(spec) {
     const syncModeUi = () => {
       const m = selMode.value;
       spec.data.mode = m;
-      boxBanana.style.display = m === "banana_manual" ? "block" : "none";
-      boxLocal.style.display = m === "banana_manual" ? "none" : "flex";
+      const isManual = m === "banana_manual";
+      const isLocal = m === "comfyui" || m === "local_diffusers";
+      taskSeg.style.display = isManual || m === "demo_mock" ? "none" : "inline-flex";
+      boxBanana.style.display = isManual ? "block" : "none";
+      boxGen.style.display = isManual ? "none" : "flex";
+      localExtra.style.display = isLocal ? "grid" : "none";
+      i2iPanel.style.display = !isManual && m !== "demo_mock" && curTask === "i2i" ? "flex" : "none";
+      if (m === "cloud_api") {
+        const prov = state.secrets?.img_provider || "dashscope_qwen";
+        const pname = prov === "dashscope_qwen" ? "百炼 Qwen" : prov === "volcengine_seedream" ? "火山豆包" : prov === "gemini_banana" ? "Gemini" : "云端 API";
+        btnGen.textContent = curTask === "i2i" ? `✨ ${pname} 图生图重绘` : `✨ ${pname} 文生图`;
+      } else if (m === "demo_mock") {
+        btnGen.textContent = "🎲 生成示例预览图 (0费用)";
+      } else {
+        btnGen.textContent = curTask === "i2i" ? "▶ 本地 I2I 重绘 (完后释放显存)" : "▶ 本地生图 (完后释放显存)";
+      }
+      graph.redrawEdges();
     };
+
     selMode.addEventListener("change", () => { syncModeUi(); scheduleSaveGraph(); });
+    body.querySelectorAll(".img-task-seg .seg-btn").forEach((b) => {
+      b.addEventListener("click", () => {
+        curTask = b.dataset.tk;
+        spec.data.task = curTask;
+        body.querySelectorAll(".img-task-seg .seg-btn").forEach((x) => x.classList.toggle("active", x === b));
+        syncModeUi();
+        scheduleSaveGraph();
+      });
+    });
     syncModeUi();
 
     el._syncUpstreamPrompt = () => {
       const { pos } = getUpstreamPrompt();
-      upPromptBox.textContent = pos || "(未连接 01 Prompt 节点，或提示词为空)";
+      const txt = pos || "(未连入 01 Prompt 节点，或提示词为空)";
+      upPromptBox.textContent = txt;
+      upPromptGen.textContent = txt;
     };
 
     body.querySelector(".node-img-box").addEventListener("click", () => fileInp.click());
@@ -445,43 +797,74 @@ function buildNodeElement(spec) {
       e.target.value = "";
     });
 
-    body.querySelector(".btn-copy-up").addEventListener("click", async () => {
-      const { pos } = getUpstreamPrompt();
-      if (!pos) { appendLog({ level: "warn", message: "上游没有提示词，请先在 01 节点优化或填写提示词。" }); return; }
-      await navigator.clipboard.writeText(pos);
-      appendLog({ level: "ok", message: `[${spec.id}] 已复制 Prompt！去 Banana 3 网页/反重力生图后，直接回来按 Ctrl+V 粘贴。` });
+    body.querySelector(".btn-up-ref").addEventListener("click", () => refInp.click());
+    refInp.addEventListener("change", async (e) => {
+      const f = e.target.files?.[0];
+      if (!f || !state.jobId) return;
+      try {
+        const res = await API.uploadRefImage(state.jobId, spec.id, f);
+        state.nodesState[spec.id] = res;
+        el._refresh(res);
+      } catch (err) {
+        appendLog({ level: "error", message: err.message });
+      }
+      e.target.value = "";
+    });
+    body.querySelector(".btn-clr-ref").addEventListener("click", async () => {
+      if (!state.jobId) return;
+      const res = await API.clearRefImage(state.jobId, spec.id);
+      state.nodesState[spec.id] = res;
+      el._refresh(res);
     });
 
-    body.querySelector(".btn-gen-local").addEventListener("click", async () => {
+    body.querySelector(".btn-copy-up").addEventListener("click", async () => {
+      const { pos } = getUpstreamPrompt();
+      if (!pos) { appendLog({ level: "warn", message: "上游没有提示词，请先在 01 节点优化或填写。" }); return; }
+      await navigator.clipboard.writeText(pos);
+      appendLog({ level: "ok", message: `[${spec.id}] 已复制 Prompt！去 Banana 3 出图后回来按 Ctrl+V 粘贴即可。` });
+    });
+
+    btnGen.addEventListener("click", async () => {
       const { pos, neg } = getUpstreamPrompt();
-      if (!pos) { appendLog({ level: "warn", message: "请先连入 01 Prompt 节点并生成提示词。" }); return; }
-      const btn = body.querySelector(".btn-gen-local");
-      btn.disabled = true;
-      btn.textContent = "⏳ 本地模型推理中...";
+      const m = selMode.value;
+      if (!pos && m !== "demo_mock") {
+        appendLog({ level: "warn", message: "请先连入 01 Prompt 节点并生成提示词。" });
+        return;
+      }
+      const refInc = graph.getIncoming(spec.id, "ref_image");
+      const origTxt = btnGen.textContent;
+      btnGen.disabled = true;
+      btnGen.textContent = "⏳ 正在生成图片...";
       el.classList.add("running");
       try {
         const res = await API.generateImage(state.jobId, spec.id, {
-          mode: selMode.value,
-          prompt: pos,
+          mode: m,
+          prompt: pos || "ceramic mug",
           negative_prompt: neg,
           model: body.querySelector(".inp-model").value.trim() || null,
-          steps: parseInt(body.querySelector(".inp-steps").value, 10) || 4,
-          size: parseInt(body.querySelector(".inp-size").value, 10) || 768,
+          steps: parseInt(body.querySelector(".inp-steps").value, 10) || 8,
+          size: parseInt(body.querySelector(".inp-size").value, 10) || 1024,
           auto_crop: chkCrop.checked,
+          use_i2i: curTask === "i2i" && m !== "demo_mock",
+          source_ref_node_id: refInc.length ? refInc[0].fromNode : null,
+          strength: scStrength.value,
+          i2i_preset: body.querySelector(".sel-i2i-preset").value,
         });
         state.nodesState[spec.id] = res;
         el._refresh(res);
       } catch (err) {
         appendLog({ level: "error", message: err.message });
+        if (err.message.includes("API Key")) openSecretsModal();
       } finally {
-        btn.disabled = false;
-        btn.textContent = "▶ 本地生图 (完后释放显存)";
+        btnGen.disabled = false;
+        btnGen.textContent = origTxt;
         el.classList.remove("running");
       }
     });
 
     el._refresh = (nst) => {
       el._syncUpstreamPrompt();
+      syncModeUi();
       const imgEl = body.querySelector(".img-prev");
       const ph = body.querySelector(".node-img-placeholder");
       const dot = el.querySelector(".node-status-dot");
@@ -495,14 +878,55 @@ function buildNodeElement(spec) {
         ph.style.display = "block";
         dot.className = "node-status-dot";
       }
+
+      // Reference image preview
+      const refThumb = body.querySelector(".ref-thumb");
+      const btnClrRef = body.querySelector(".btn-clr-ref");
+      const refStatus = body.querySelector(".ref-status");
+      if (nst?.ref_image_url) {
+        refThumb.src = `${nst.ref_image_url}?t=${Date.now()}`;
+        refThumb.style.display = "block";
+        btnClrRef.style.display = "inline-flex";
+        refStatus.textContent = `已加载底图: ${nst.ref_image_file || "ref.png"}`;
+      } else {
+        refThumb.style.display = "none";
+        btnClrRef.style.display = "none";
+        refStatus.textContent = "参考底图（图生图输入）";
+      }
+
+      // Candidate history gallery
+      const hist = nst?.history || [];
+      if (hist.length > 1) {
+        histStrip.style.display = "flex";
+        histStrip.innerHTML = "";
+        hist.forEach((h) => {
+          const im = document.createElement("img");
+          im.className = `hist-thumb ${h.file === nst.image_file ? "active" : ""}`;
+          im.src = `${h.url}?t=${h.ts || 1}`;
+          im.title = `切换到 ${h.file} (${h.source || ""})`;
+          im.addEventListener("click", async () => {
+            try {
+              const updated = await API.selectImageHistory(state.jobId, spec.id, h.file);
+              state.nodesState[spec.id] = updated;
+              el._refresh(updated);
+            } catch (e) {
+              appendLog({ level: "error", message: e.message });
+            }
+          });
+          histStrip.appendChild(im);
+        });
+      } else {
+        histStrip.style.display = "none";
+      }
     };
     return el;
   }
 
-  // ===== 03 · TRIPO 3D (REAL v3 API / LOCAL UPLOAD / DEMO) =====
+  // ===== 03 · TRIPO 3D (REAL v3 API + H/P SERIES + RESUME / LOCAL UPLOAD / DEMO) =====
   if (spec.type === "tripo_mesh") {
     const mode = spec.data.mode || "demo_preset";
     const preset = spec.data.preset || "ceramic_mug";
+    const tripoModel = spec.data.model_version || "v3.1-20260211";
     const el = makeNodeShell(
       spec,
       spec.data.title || "03 · Tripo 3D",
@@ -519,9 +943,9 @@ function buildNodeElement(spec) {
 
     body.innerHTML = `
       <div class="n-row">
-        <span class="n-label">模式</span>
+        <span class="n-label">生成模式</span>
         <select class="bl-select sel-tmode">
-          <option value="tripo_v3" ${mode === "tripo_v3" ? "selected" : ""}>Tripo v3 真 API (付费)</option>
+          <option value="tripo_v3" ${mode === "tripo_v3" ? "selected" : ""}>Tripo v3 真 API (按量计费)</option>
           <option value="demo_preset" ${mode === "demo_preset" ? "selected" : ""}>示例凹面模型 (0 费用)</option>
         </select>
       </div>
@@ -529,8 +953,22 @@ function buildNodeElement(spec) {
         <span class="n-label">内置示例</span>
         <select class="bl-select sel-preset">${presetOpts}</select>
       </div>
-      <label class="check-row t-pbr-row" style="display:none;"><input type="checkbox" class="chk-pbr" checked /> 启用 HD PBR 贴图</label>
+      <div class="t-api-opts" style="display:none;flex-direction:column;gap:6px;">
+        <div class="n-row">
+          <span class="n-label">模型系列</span>
+          <select class="bl-select sel-tmodel">
+            <option value="v3.1-20260211" ${tripoModel === "v3.1-20260211" ? "selected" : ""}>H3.1 Standard (均衡推荐)</option>
+            <option value="v3.5-20261108" ${tripoModel === "v3.5-20261108" ? "selected" : ""}>H3.5 High-Detail (高细节)</option>
+            <option value="P2-20260801" ${tripoModel === "P2-20260801" ? "selected" : ""}>P2 Clean Low-Poly (仿真低模)</option>
+          </select>
+        </div>
+        <div style="display:flex;gap:12px;">
+          <label class="check-row"><input type="checkbox" class="chk-pbr" checked /> HD PBR 贴图</label>
+          <label class="check-row"><input type="checkbox" class="chk-quad" ${spec.data.quad ? "checked" : ""} /> Quad 四边面</label>
+        </div>
+      </div>
       <button class="bl-btn orange full btn-run-tripo">▶ 生成 3D 并自动更新下游</button>
+      <button class="bl-btn primary full btn-resume-tripo" style="display:${st.pending_task_id ? "inline-flex" : "none"};">↻ 断点续拉未完成任务</button>
       <div class="prog-track"><div class="prog-bar"></div></div>
       <label class="bl-btn full" style="cursor:pointer;">
         上传本地 .glb / .obj / .stl
@@ -541,8 +979,10 @@ function buildNodeElement(spec) {
 
     const selMode = body.querySelector(".sel-tmode");
     const selPreset = body.querySelector(".sel-preset");
+    const selTModel = body.querySelector(".sel-tmodel");
     const demoRow = body.querySelector(".t-demo-row");
-    const pbrRow = body.querySelector(".t-pbr-row");
+    const apiOpts = body.querySelector(".t-api-opts");
+    const btnResume = body.querySelector(".btn-resume-tripo");
     const progTrack = body.querySelector(".prog-track");
     const progBar = body.querySelector(".prog-bar");
 
@@ -550,12 +990,14 @@ function buildNodeElement(spec) {
       const m = selMode.value;
       spec.data.mode = m;
       demoRow.style.display = m === "demo_preset" ? "grid" : "none";
-      pbrRow.style.display = m === "tripo_v3" ? "flex" : "none";
+      apiOpts.style.display = m === "tripo_v3" ? "flex" : "none";
       body.querySelector(".btn-run-tripo").textContent =
         m === "tripo_v3" ? "▶ 提交 Tripo v3 API (计费)" : "▶ 生成示例 GLB 并刷新下游";
     };
     selMode.addEventListener("change", () => { syncTMode(); scheduleSaveGraph(); });
     selPreset.addEventListener("change", () => { spec.data.preset = selPreset.value; scheduleSaveGraph(); });
+    selTModel.addEventListener("change", () => { spec.data.model_version = selTModel.value; scheduleSaveGraph(); });
+    body.querySelector(".chk-quad").addEventListener("change", (e) => { spec.data.quad = e.target.checked; scheduleSaveGraph(); });
     syncTMode();
 
     el._setProgress = (pct, msg) => {
@@ -572,7 +1014,7 @@ function buildNodeElement(spec) {
         const inc = graph.getIncoming(spec.id, "image");
         if (!inc.length) { appendLog({ level: "warn", message: "请先将 02 生图节点连入此 Tripo 节点的 Image 端口。" }); return; }
         srcImgNodeId = inc[0].fromNode;
-        if (!confirm("确认提交图片到 Tripo3D v3 官方 API？这将消耗你的 Tripo 额度。")) return;
+        if (!confirm("确认提交图片到 Tripo3D v3 官方 API？这将消耗你的 Tripo 积分。")) return;
       }
 
       const btn = body.querySelector(".btn-run-tripo");
@@ -584,11 +1026,12 @@ function buildNodeElement(spec) {
           mode: m,
           preset: selPreset.value,
           source_image_node_id: srcImgNodeId,
+          model_version: selTModel.value,
           pbr: body.querySelector(".chk-pbr").checked,
+          quad: body.querySelector(".chk-quad").checked,
         });
         state.nodesState[spec.id] = res;
         el._refresh(res);
-        // AUTO-CASCADE to connected Blender -> MuJoCo nodes!
         await cascadeFromNode(spec.id);
       } catch (err) {
         body.querySelector(".mesh-info").className = "n-badge-box err mesh-info";
@@ -603,6 +1046,25 @@ function buildNodeElement(spec) {
     };
     el._runNode = runTripo;
     body.querySelector(".btn-run-tripo").addEventListener("click", runTripo);
+
+    btnResume.addEventListener("click", async () => {
+      if (!state.jobId) return;
+      btnResume.disabled = true;
+      el.classList.add("running");
+      try {
+        const res = await API.resumeTripo(state.jobId, spec.id);
+        state.nodesState[spec.id] = res;
+        el._refresh(res);
+        await cascadeFromNode(spec.id);
+      } catch (err) {
+        body.querySelector(".mesh-info").className = "n-badge-box err mesh-info";
+        body.querySelector(".mesh-info").textContent = err.message;
+      } finally {
+        btnResume.disabled = false;
+        el.classList.remove("running");
+        setTimeout(() => progTrack.classList.remove("visible"), 1200);
+      }
+    });
 
     body.querySelector(".mesh-file").addEventListener("change", async (e) => {
       const f = e.target.files?.[0];
@@ -624,6 +1086,7 @@ function buildNodeElement(spec) {
     el._refresh = (nst) => {
       const dot = el.querySelector(".node-status-dot");
       const info = body.querySelector(".mesh-info");
+      btnResume.style.display = nst?.pending_task_id ? "inline-flex" : "none";
       if (nst?.mesh_file) {
         dot.className = "node-status-dot done";
         info.className = "n-badge-box ok mesh-info";
@@ -1497,9 +1960,15 @@ async function loadProjectSnapshot(snapshot) {
     }
   }
 
+  const minWidths = { prompt_opt: 326, image_gen: 332, tripo_mesh: 296, blender_process: 356, mujoco_sim: 382, dual_export: 300 };
   const gSpec = snapshot.graph || defaultGraphSpec();
   graph.clear();
-  for (const n of gSpec.nodes || []) addNodeToGraph(n);
+  for (const n of gSpec.nodes || []) {
+    if (minWidths[n.type] && (!n.width || n.width < minWidths[n.type])) {
+      n.width = minWidths[n.type];
+    }
+    addNodeToGraph(n);
+  }
   for (const e of gSpec.edges || []) graph.addEdge(e.fromNode, e.fromPort, e.toNode, e.toPort, e.dtype, false);
 
   // Sync upstream prompt labels & object tables
@@ -1559,26 +2028,119 @@ $("#btn-add-object").addEventListener("click", async () => {
   await graph.nodes.get(tripoId)?.el._runNode?.();
 });
 
-// ---------- API Keys Modal ----------
+// ---------- API Keys Modal (Presets + DashScope Reuse + 1-Click Connectivity Test) ----------
 function updateKeyPills(sec) {
   state.secrets = sec;
-  const pDs = $("#pill-ds");
-  pDs.textContent = sec.llm_api_key_set ? "DS ✓" : "DS 未配";
-  pDs.className = `env-pill ${sec.llm_api_key_set ? "ok" : "warn"}`;
+  const pLlm = $("#pill-llm");
+  const llmProv = sec.llm_provider === "dashscope_qwen" ? "Qwen" : sec.llm_provider === "deepseek" ? "DS" : "LLM";
+  pLlm.textContent = sec.llm_api_key_set ? `${llmProv} ✓` : `${llmProv} 未配`;
+  pLlm.className = `env-pill clickable ${sec.llm_api_key_set ? "ok" : "warn"}`;
+
+  const pImg = $("#pill-img");
+  const imgProv = sec.img_provider === "dashscope_qwen" ? "Qwen图" : sec.img_provider === "volcengine_seedream" ? "豆包图" : sec.img_provider === "gemini_banana" ? "Banana" : "生图";
+  pImg.textContent = sec.img_effective_key_set ? `${imgProv} ✓` : `${imgProv} 未配`;
+  pImg.className = `env-pill clickable ${sec.img_effective_key_set ? "ok" : "warn"}`;
 
   const pTr = $("#pill-tripo");
   pTr.textContent = sec.tripo_api_key_set ? "Tripo ✓" : "Tripo 未配";
-  pTr.className = `env-pill ${sec.tripo_api_key_set ? "ok" : "warn"}`;
+  pTr.className = `env-pill clickable ${sec.tripo_api_key_set ? "ok" : "warn"}`;
+}
+
+function populateProviderSelects() {
+  const presets = state.env?.provider_presets || { llm: [], image: [] };
+  const llmSel = $("#sec-llm-provider");
+  const imgSel = $("#sec-img-provider");
+  if (!llmSel.options.length && presets.llm?.length) {
+    llmSel.innerHTML = presets.llm.map((p) => `<option value="${p.id}">${p.label}</option>`).join("");
+  }
+  if (!imgSel.options.length && presets.image?.length) {
+    imgSel.innerHTML = presets.image.map((p) => `<option value="${p.id}">${p.label}</option>`).join("");
+  }
+}
+
+function populateModelSelect(selEl, models, currentVal, customInputEl = null) {
+  const uniq = Array.from(new Set([...(models || []), currentVal].filter(Boolean)));
+  selEl.innerHTML = uniq.map((m) => `<option value="${m}">${m}</option>`).join("")
+    + (customInputEl ? `<option value="__custom__">自定义模型 ID…</option>` : "");
+  if (currentVal && uniq.includes(currentVal)) {
+    selEl.value = currentVal;
+    if (customInputEl) {
+      customInputEl.value = currentVal;
+      customInputEl.style.display = "none";
+    }
+  } else if (uniq.length) {
+    selEl.value = uniq[0];
+    if (customInputEl) {
+      customInputEl.value = uniq[0];
+      customInputEl.style.display = "none";
+    }
+  }
+}
+
+function getModalLlmModel() {
+  const sel = $("#sec-llm-model-sel");
+  return sel.value === "__custom__" ? $("#sec-llm-model").value.trim() : sel.value;
+}
+
+function collectModalFormValues() {
+  return {
+    llm_provider: $("#sec-llm-provider").value,
+    llm_api_key: $("#sec-llm-key").value,
+    llm_base_url: $("#sec-llm-url").value,
+    llm_model: getModalLlmModel(),
+    img_provider: $("#sec-img-provider").value,
+    img_api_key: $("#sec-img-key").value,
+    img_reuse_llm_key: $("#sec-img-reuse").checked,
+    img_base_url: $("#sec-img-url").value,
+    img_model: $("#sec-img-model-sel").value || $("#sec-img-model").value,
+    img_i2i_model: $("#sec-img-i2i-sel").value || $("#sec-img-i2i-model").value,
+    tripo_api_key: $("#sec-tripo-key").value,
+    tripo_base_url: $("#sec-tripo-url").value,
+    tripo_model: $("#sec-tripo-model").value,
+    local_diffusers_model: $("#sec-diffusers").value,
+    local_comfy_url: $("#sec-comfy-url").value,
+    local_comfy_ckpt: $("#sec-comfy-ckpt").value,
+  };
+}
+
+function syncImageReuseRow() {
+  const isDash = $("#sec-img-provider").value === "dashscope_qwen";
+  $("#wrap-reuse-llm").style.display = isDash ? "flex" : "none";
+}
+
+function syncLlmModelsDropdown(providerId, selectedModel, extraModels = []) {
+  const p = (state.env?.provider_presets?.llm || []).find((x) => x.id === providerId);
+  const models = [...(extraModels || []), ...(p?.models || [])];
+  populateModelSelect($("#sec-llm-model-sel"), models, selectedModel || p?.model || "deepseek-chat", $("#sec-llm-model"));
+}
+
+function syncImgModelsDropdown(providerId, t2iModel, i2iModel) {
+  const p = (state.env?.provider_presets?.image || []).find((x) => x.id === providerId);
+  populateModelSelect($("#sec-img-model-sel"), p?.models || [p?.model], t2iModel || p?.model);
+  populateModelSelect($("#sec-img-i2i-sel"), p?.i2i_models || p?.models || [p?.i2i_model], i2iModel || p?.i2i_model || p?.model);
 }
 
 async function openSecretsModal() {
   renderer.setSuspended(true);
+  populateProviderSelects();
   const sec = await API.getSecrets();
+  const llmProv = sec.llm_provider || "dashscope_qwen";
+  $("#sec-llm-provider").value = llmProv;
   $("#sec-llm-key").value = sec.llm_api_key || "";
   $("#sec-llm-url").value = sec.llm_base_url || "";
-  $("#sec-llm-model").value = sec.llm_model || "";
+  syncLlmModelsDropdown(llmProv, sec.llm_model, state.fetchedLlmModels);
   $("#st-llm").textContent = sec.llm_api_key_set ? "已配置 ✓" : "未配置";
   $("#st-llm").className = `env-pill ${sec.llm_api_key_set ? "ok" : "warn"}`;
+
+  const imgProv = sec.img_provider || "dashscope_qwen";
+  $("#sec-img-provider").value = imgProv;
+  $("#sec-img-key").value = sec.img_api_key || "";
+  $("#sec-img-reuse").checked = sec.img_reuse_llm_key !== false;
+  $("#sec-img-url").value = sec.img_base_url || "";
+  syncImgModelsDropdown(imgProv, sec.img_model, sec.img_i2i_model);
+  $("#st-img").textContent = sec.img_reusing_llm_key ? "复用百炼 Key ✓" : sec.img_effective_key_set ? "已配置 ✓" : "未配置";
+  $("#st-img").className = `env-pill ${sec.img_effective_key_set ? "ok" : "warn"}`;
+  syncImageReuseRow();
 
   $("#sec-tripo-key").value = sec.tripo_api_key || "";
   $("#sec-tripo-url").value = sec.tripo_base_url || "";
@@ -1589,9 +2151,12 @@ async function openSecretsModal() {
   $("#sec-diffusers").value = sec.local_diffusers_model || "";
   $("#sec-comfy-url").value = sec.local_comfy_url || "";
   $("#sec-comfy-ckpt").value = sec.local_comfy_ckpt || "";
-  $("#sec-oai-url").value = sec.local_openai_img_url || "";
-  $("#sec-oai-model").value = sec.local_openai_img_model || "";
 
+  ["llm", "img", "tripo"].forEach((k) => {
+    const el = $(`#test-res-${k}`);
+    el.className = "test-res-line";
+    el.textContent = "";
+  });
   $("#modal-backdrop").classList.add("visible");
 }
 
@@ -1600,25 +2165,188 @@ function closeSecretsModal() {
   renderer.setSuspended(false);
 }
 
+$("#sec-llm-provider").addEventListener("change", (e) => {
+  const p = (state.env?.provider_presets?.llm || []).find((x) => x.id === e.target.value);
+  if (p) {
+    $("#sec-llm-url").value = p.base_url;
+    $("#sec-llm-key").placeholder = p.key_placeholder || "sk-...";
+    state.fetchedLlmModels = [];
+    syncLlmModelsDropdown(p.id, p.model, []);
+  }
+});
+
+$("#sec-llm-model-sel").addEventListener("change", (e) => {
+  const custom = e.target.value === "__custom__";
+  $("#sec-llm-model").style.display = custom ? "block" : "none";
+  if (custom) $("#sec-llm-model").focus();
+});
+
+$("#btn-fetch-llm-models").addEventListener("click", async () => {
+  const btn = $("#btn-fetch-llm-models");
+  const resEl = $("#test-res-llm");
+  btn.disabled = true;
+  btn.textContent = "⏳ 拉取中...";
+  try {
+    const r = await API.fetchLlmModels(collectModalFormValues());
+    resEl.className = `test-res-line ${r.ok ? "ok" : "err"}`;
+    resEl.textContent = `${r.ok ? "✅" : "❌"} ${r.message}`;
+    if (r.ok && r.models?.length) {
+      state.fetchedLlmModels = r.models;
+      syncLlmModelsDropdown($("#sec-llm-provider").value, getModalLlmModel(), r.models);
+      for (const n of graph.nodes.values()) n.el._syncModels?.();
+    }
+  } catch (err) {
+    resEl.className = "test-res-line err";
+    resEl.textContent = `❌ ${err.message}`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🔄 拉取模型";
+  }
+});
+
+$("#sec-img-provider").addEventListener("change", (e) => {
+  const p = (state.env?.provider_presets?.image || []).find((x) => x.id === e.target.value);
+  if (p) {
+    $("#sec-img-url").value = p.base_url;
+    $("#sec-img-key").placeholder = p.key_placeholder || "sk-...";
+    syncImgModelsDropdown(p.id, p.model, p.i2i_model || p.model);
+  }
+  syncImageReuseRow();
+});
+
+$$(".btn-eye").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const inp = $(`#${btn.dataset.target}`);
+    if (!inp) return;
+    inp.type = inp.type === "password" ? "text" : "password";
+  });
+});
+
+async function runModalTest(service, btnId, resId) {
+  const btn = $(btnId);
+  const resEl = $(resId);
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "⏳ 测试中...";
+  resEl.className = "test-res-line";
+  try {
+    const r = await API.testSecrets(service, collectModalFormValues());
+    resEl.className = `test-res-line ${r.ok ? "ok" : "err"}`;
+    resEl.textContent = `${r.ok ? "✅" : "❌"} ${r.message}`;
+  } catch (err) {
+    resEl.className = "test-res-line err";
+    resEl.textContent = `❌ ${err.message}`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+$("#btn-test-llm").addEventListener("click", () => runModalTest("llm", "#btn-test-llm", "#test-res-llm"));
+$("#btn-test-img").addEventListener("click", () => runModalTest("image", "#btn-test-img", "#test-res-img"));
+$("#btn-test-tripo").addEventListener("click", () => runModalTest("tripo", "#btn-test-tripo", "#test-res-tripo"));
+
+$("#pill-llm").addEventListener("click", openSecretsModal);
+$("#pill-img").addEventListener("click", openSecretsModal);
+$("#pill-tripo").addEventListener("click", openSecretsModal);
+
 $("#btn-api-keys").addEventListener("click", openSecretsModal);
 $("#btn-close-modal").addEventListener("click", closeSecretsModal);
 $("#btn-cancel-modal").addEventListener("click", closeSecretsModal);
 $("#btn-save-modal").addEventListener("click", async () => {
-  const saved = await API.saveSecrets({
-    llm_api_key: $("#sec-llm-key").value,
-    llm_base_url: $("#sec-llm-url").value,
-    llm_model: $("#sec-llm-model").value,
-    tripo_api_key: $("#sec-tripo-key").value,
-    tripo_base_url: $("#sec-tripo-url").value,
-    tripo_model: $("#sec-tripo-model").value,
-    local_diffusers_model: $("#sec-diffusers").value,
-    local_comfy_url: $("#sec-comfy-url").value,
-    local_comfy_ckpt: $("#sec-comfy-ckpt").value,
-    local_openai_img_url: $("#sec-oai-url").value,
-    local_openai_img_model: $("#sec-oai-model").value,
-  });
+  const vals = collectModalFormValues();
+  // Quick client-side guard against accidentally pasting a URL into an API Key box
+  for (const [k, label] of [["llm_api_key", "LLM API Key"], ["img_api_key", "生图 API Key"], ["tripo_api_key", "Tripo API Key"]]) {
+    const v = String(vals[k] || "").trim();
+    if (v && !v.startsWith("***") && (v.startsWith("http://") || v.startsWith("https://") || v.includes("/"))) {
+      appendLog({ level: "error", message: `${label} 中似乎粘贴了网址（${v.slice(0, 30)}），请清空并重新粘贴真实密钥！` });
+      alert(`${label} 中似乎粘贴了网址而不是密钥，请重新粘贴正确的 API Key！`);
+      return;
+    }
+  }
+  const saved = await API.saveSecrets(vals);
   updateKeyPills(saved);
+  for (const n of graph.nodes.values()) {
+    if (n.type === "image_gen") n.el._refresh?.(state.nodesState[n.id]);
+    if (n.type === "prompt_opt") n.el._syncModels?.();
+  }
   closeSecretsModal();
+});
+
+// ---------- Topbar DAG Run & Resource Pool Telemetry ----------
+const dagPop = $("#dag-popover");
+$("#btn-dag-opts").addEventListener("click", (e) => {
+  e.stopPropagation();
+  const r = $("#btn-run-dag").getBoundingClientRect();
+  dagPop.style.left = `${Math.max(12, r.left)}px`;
+  dagPop.style.top = `${r.bottom + 6}px`;
+  dagPop.classList.toggle("visible");
+});
+window.addEventListener("pointerdown", (e) => {
+  if (!e.target.closest("#dag-popover") && !e.target.closest("#btn-dag-opts")) {
+    dagPop.classList.remove("visible");
+  }
+});
+
+function setDagRunBtnState(running) {
+  state.dagRunning = running;
+  const btn = $("#btn-run-dag");
+  if (running) {
+    btn.className = "bl-btn danger";
+    btn.textContent = "■ 取消 DAG";
+  } else {
+    btn.className = "bl-btn green";
+    btn.textContent = "▶ 运行 DAG";
+  }
+}
+
+function updatePoolHud(pools) {
+  if (!pools) return;
+  for (const k of ["api", "cpu", "gpu"]) {
+    const p = pools[k];
+    const chip = $(`#pool-${k}`);
+    if (!p || !chip) continue;
+    const q = p.queued ? ` (+${p.queued})` : "";
+    chip.textContent = `${k.toUpperCase()} ${p.active}/${p.limit}${q}`;
+    chip.classList.toggle("busy", p.active > 0 || p.queued > 0);
+  }
+}
+
+async function triggerRunDag() {
+  if (!state.jobId) return;
+  if (state.dagRunning) {
+    await API.cancelDag(state.jobId);
+    return;
+  }
+  dagPop.classList.remove("visible");
+  setDagRunBtnState(true);
+  for (const n of graph.nodes.values()) n.el._setDagStatus?.(null);
+  try {
+    const serialized = graph.serialize();
+    await API.runDag(state.jobId, {
+      graph: serialized,
+      force_rerun: $("#dag-force-rerun").checked,
+      allow_paid_tripo: $("#dag-allow-tripo").checked,
+      barrier_policy: $("#dag-barrier-policy").value,
+    });
+  } catch (err) {
+    appendLog({ level: "error", message: `DAG 运行失败: ${err.message}` });
+  } finally {
+    setDagRunBtnState(false);
+  }
+}
+
+$("#btn-run-dag").addEventListener("click", triggerRunDag);
+$("#btn-dag-go").addEventListener("click", triggerRunDag);
+$("#btn-dag-validate").addEventListener("click", async () => {
+  if (!state.jobId) return;
+  try {
+    const res = await API.validateDag(state.jobId, graph.serialize());
+    const waveTxt = res.levels.map((lv, i) => `Wave ${i + 1}: [${lv.join(", ")}]`).join(" → ");
+    appendLog({ level: "ok", message: `[DAG 校验通过] 无环 · 共 ${res.total_nodes} 节点 · ${waveTxt}` });
+  } catch (err) {
+    appendLog({ level: "error", message: `[DAG 环检测拦截] ${err.message}` });
+  }
 });
 
 // ---------- Focus Mode & Lightbox ----------
@@ -1721,12 +2449,12 @@ ctxMenu.querySelectorAll(".ctx-item").forEach((btn) => {
     const type = btn.dataset.add;
     state.nodeCounter += 1;
     const id = `n_${type}_${state.nodeCounter}`;
-    const widths = { prompt_opt: 270, image_gen: 278, tripo_mesh: 252, blender_process: 336, mujoco_sim: 356, dual_export: 272 };
+    const widths = { prompt_opt: 326, image_gen: 332, tripo_mesh: 296, blender_process: 356, mujoco_sim: 382, dual_export: 300 };
     addNodeToGraph({
       id, type,
       x: Math.round(state.ctxPos.x), y: Math.round(state.ctxPos.y),
-      width: widths[type] || 280,
-      data: type === "mujoco_sim" ? { engine: "win", nworld: 1, autostart: false, objProps: {} } : {},
+      width: widths[type] || 310,
+      data: type === "mujoco_sim" ? { engine: "win", nworld: 1, autostart: false, objProps: {} } : type === "image_gen" ? { mode: "cloud_api" } : {},
     });
     graph.selectNode(id);
     scheduleSaveGraph();
@@ -1827,7 +2555,33 @@ async function boot() {
       graph.nodes.get(ev.node_id)?.el._setProgress?.(ev.progress, ev.message);
     } else if (ev.type === "node_updated" && ev.job_id === state.jobId) {
       state.nodesState[ev.node_id] = ev.state;
+      if (ev.state?.kind === "blender" && ev.state.preview_glb_url) {
+        await renderer.loadBlenderNodeAsset(ev.node_id, ev.state);
+      }
       graph.nodes.get(ev.node_id)?.el._refresh?.(ev.state);
+      if (ev.state?.kind === "mujoco") {
+        const mjNode = graph.nodes.get(ev.node_id);
+        if (mjNode) {
+          mjNode.el._onInputsChanged?.(false);
+          if (state.simStreams.has(ev.node_id)) {
+            const cur = state.simStreams.get(ev.node_id);
+            startNodeSim(ev.node_id, cur.engine, cur.nworld, cur.onUpdate);
+          }
+        }
+      }
+    } else if (ev.type === "dag_pool_stats" && ev.job_id === state.jobId) {
+      updatePoolHud(ev.pools);
+    } else if (ev.type === "dag_node_status" && ev.job_id === state.jobId) {
+      graph.nodes.get(ev.node_id)?.el._setDagStatus?.(ev.status, ev.pool, ev.elapsed_ms, ev.detail);
+      graph.setNodeFlowActive(ev.node_id, ev.status === "running");
+    } else if (ev.type === "graph_reloaded" && ev.job_id === state.jobId) {
+      const snap = await API.getJob(state.jobId);
+      await loadProjectSnapshot(snap);
+      requestAnimationFrame(() => graph.fitView(36));
+    } else if (ev.type === "dag_started" && ev.job_id === state.jobId) {
+      setDagRunBtnState(true);
+    } else if (ev.type === "dag_finished" && ev.job_id === state.jobId) {
+      setDagRunBtnState(false);
     }
   });
 
@@ -1848,7 +2602,7 @@ async function boot() {
 
     const snap = await API.bootstrapDemo();
     await loadProjectSnapshot(snap);
-    appendLog({ level: "ok", message: "v2 Multi-Object DAG Studio ready! Click '+ Add Object' to stack a second object into the MuJoCo scene." });
+    appendLog({ level: "ok", message: "v3 DAG 仿真工作台就绪！点击「⚙ API 配置」一键接入百炼 Qwen / DeepSeek / Tripo，或在 01 节点测试「场景拆解 + 动态并发」。" });
   } catch (err) {
     appendLog({ level: "error", message: `Boot error: ${err.message}` });
   }

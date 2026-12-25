@@ -112,7 +112,7 @@ export class InfiniteNodeGraph {
     });
 
     this.layerEl.addEventListener("wheel", (e) => {
-      if (e.target.closest("textarea, select, .obj-table")) return;
+      if (e.target.closest("textarea, select, .obj-table, .scene-items-list")) return;
       if (e.altKey && e.target.closest(".node-3d-slot")) return;
       e.preventDefault();
       const rect = this.layerEl.getBoundingClientRect();

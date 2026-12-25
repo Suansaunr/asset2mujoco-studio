@@ -59,25 +59,42 @@ def world_bounds(obj):
 
 
 def extract_base_color_texture(obj, out_png: Path) -> bool:
+    """Prefer the image texture linked to Principled BSDF Base Color, falling back to any TEX_IMAGE."""
+    ordered_images = []
+    fallback_images = []
     for mat in obj.data.materials:
         if not mat or not mat.use_nodes:
             continue
-        for node in mat.node_tree.nodes:
-            if node.type == "TEX_IMAGE" and node.image is not None:
-                img = node.image
-                try:
-                    img.filepath_raw = str(out_png)
-                    img.file_format = "PNG"
-                    img.save()
-                    if out_png.exists() and out_png.stat().st_size > 0:
-                        return True
-                except Exception:
-                    try:
-                        img.save_render(str(out_png))
-                        if out_png.exists() and out_png.stat().st_size > 0:
-                            return True
-                    except Exception:
-                        pass
+        nodes = mat.node_tree.nodes
+        # 1. Follow Principled BSDF Base Color link first (avoids grabbing normal/roughness maps!)
+        for node in nodes:
+            if node.type == "BSDF_PRINCIPLED":
+                bc = node.inputs.get("Base Color")
+                if bc and bc.is_linked:
+                    src = bc.links[0].from_node
+                    if src.type == "TEX_IMAGE" and src.image is not None:
+                        ordered_images.append(src.image)
+        # 2. Fallback: any other TEX_IMAGE node
+        for node in nodes:
+            if node.type == "TEX_IMAGE" and node.image is not None and node.image not in ordered_images:
+                fallback_images.append(node.image)
+
+    for img in ordered_images + fallback_images:
+        try:
+            # save_render converts packed JPEG/WebP to genuine PNG according to scene.render.image_settings
+            bpy.context.scene.render.image_settings.file_format = "PNG"
+            img.save_render(str(out_png))
+            if out_png.exists() and out_png.stat().st_size > 0:
+                return True
+        except Exception:
+            try:
+                img.filepath_raw = str(out_png)
+                img.file_format = "PNG"
+                img.save()
+                if out_png.exists() and out_png.stat().st_size > 0:
+                    return True
+            except Exception:
+                pass
     return False
 
 
@@ -170,21 +187,32 @@ def main() -> None:
     obj.location = (-cx, -cy, dz)
     bpy.ops.object.transform_apply(location=True, rotation=False, scale=False)
 
-    # Optional decimate modifier
+    def _count_mesh(o) -> tuple[int, int]:
+        dg = bpy.context.evaluated_depsgraph_get()
+        eo = o.evaluated_get(dg)
+        me = eo.to_mesh()
+        me.calc_loop_triangles()
+        vc, tc = len(me.vertices), len(me.loop_triangles)
+        eo.to_mesh_clear()
+        return vc, tc
+
+    raw_verts, raw_tris = _count_mesh(obj)
+
+    # User decimate modifier + smart safety cap for million-poly AI sculpts (e.g. Tripo H3.5 2M tris -> <=35k tris)
     decimate_ratio = float(cfg.get("decimate_ratio", 1.0))
-    if 0.05 <= decimate_ratio < 0.999:
+    max_visual_tris = int(cfg.get("max_visual_tris", 35000) or 35000)
+    auto_decimated = False
+    effective_ratio = decimate_ratio
+    if raw_tris > max_visual_tris and raw_tris * decimate_ratio > max_visual_tris:
+        effective_ratio = max(0.01, max_visual_tris / float(raw_tris))
+        auto_decimated = True
+
+    if 0.005 <= effective_ratio < 0.999:
         mod = obj.modifiers.new(name="StudioDecimate", type="DECIMATE")
-        mod.ratio = decimate_ratio
+        mod.ratio = effective_ratio
         bpy.ops.object.modifier_apply(modifier=mod.name)
 
-    # Ensure triangles count cleanly computed
-    depsgraph = bpy.context.evaluated_depsgraph_get()
-    eval_obj = obj.evaluated_get(depsgraph)
-    mesh_eval = eval_obj.to_mesh()
-    mesh_eval.calc_loop_triangles()
-    vert_count = len(mesh_eval.vertices)
-    tri_count = len(mesh_eval.loop_triangles)
-    eval_obj.to_mesh_clear()
+    vert_count, tri_count = _count_mesh(obj)
 
     (x0, x1), (y0, y1), (z0, z1) = world_bounds(obj)
     size_xyz = [round(x1 - x0, 5), round(y1 - y0, 5), round(z1 - z0, 5)]
@@ -225,6 +253,8 @@ def main() -> None:
     result = {
         "processor": "blender_bpy",
         "blender_version": bpy.app.version_string,
+        "raw_triangles": raw_tris,
+        "auto_decimated": auto_decimated,
         "vertices": vert_count,
         "triangles": tri_count,
         "size_xyz": size_xyz,

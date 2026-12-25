@@ -35,20 +35,18 @@ from .config import (
     get_environment_status,
     win_to_wsl_path,
 )
+from .engine.dag import CycleDetectedError, DAGGraph
+from .engine.runner import DAGPipelineRunner
 from .exporter import build_zip_bundle, export_to_windows, export_to_wsl
 from .node_store import ProjectStore, sanitize
 from .processors.demo_assets import PRESETS, generate_demo_glb, generate_demo_reference_image
 from .processors.mesh_processor import process_mesh_stage
 from .processors.mjcf_builder import build_multi_object_mjcf
-from .providers.image_provider import (
-    generate_via_comfyui,
-    generate_via_local_diffusers,
-    generate_via_openai_image_api,
-    prepare_image_for_3d,
-)
-from .providers.prompt_provider import optimize_prompt_with_llm
-from .providers.tripo_provider import generate_glb_via_tripo_v3
-from .secrets_store import get_masked_secrets, save_secrets
+from .providers.connectivity import fetch_llm_models, test_image_connection, test_llm_connection, test_tripo_connection
+from .providers.image_provider import I2I_PRESETS, generate_image_unified, prepare_image_for_3d
+from .providers.prompt_provider import decompose_scene_with_llm, optimize_prompt_with_llm
+from .providers.tripo_provider import generate_glb_via_tripo_v3, resume_tripo_v3_task
+from .secrets_store import PROVIDER_PRESETS, get_masked_secrets, save_secrets
 
 store = ProjectStore()
 
@@ -105,6 +103,7 @@ active_gpu_procs: dict[str, tuple[subprocess.Popen, WebSocket]] = {}
 STUDIO_PORT = 8811
 active_studio: dict[str, Any] = {"proc": None, "job_id": None, "node_id": None, "target": None, "port": STUDIO_PORT}
 studio_http_client: httpx.AsyncClient | None = None
+studio_start_lock = asyncio.Lock()
 
 
 def get_studio_http_client() -> httpx.AsyncClient:
@@ -200,8 +199,18 @@ async def lifespan(app: FastAPI):
         stop_studio_process()
 
 
-app = FastAPI(title="Asset2MuJoCo Studio v2", lifespan=lifespan)
+app = FastAPI(title="Asset2MuJoCo Studio v3", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+dag_runner = DAGPipelineRunner(
+    store=store,
+    broadcast=hub.broadcast,
+    log=hub.log_sync,
+    pre_gpu_hook=stop_all_gpu_streams,
+    api_limit=4,
+    cpu_limit=2,
+    gpu_limit=1,
+)
 
 
 @app.middleware("http")
@@ -224,13 +233,31 @@ class PromptOptimizeReq(BaseModel):
     multiview: bool = False
     style_hint: str = "realistic PBR product"
     transparent_bg: bool = True
+    model: str | None = None
+
+
+class PromptDecomposeReq(BaseModel):
+    scene_idea: str
+    max_objects: int = 3
+    style_hint: str = "realistic PBR product"
+    transparent_bg: bool = True
+    demo: bool = False
+    model: str | None = None
 
 
 class PromptSaveReq(BaseModel):
+    mode: str = "single"
     idea: str = ""
     positive_prompt: str = ""
     negative_prompt: str = ""
     multiview: bool = False
+    scene_summary: str = ""
+    scene_items: list[dict[str, Any]] | None = None
+
+
+class SecretTestReq(BaseModel):
+    service: str  # llm | image | tripo
+    overrides: dict[str, Any] | None = None
 
 
 class ImagePasteReq(BaseModel):
@@ -239,15 +266,24 @@ class ImagePasteReq(BaseModel):
     auto_crop: bool = True
 
 
+class ImageHistorySelectReq(BaseModel):
+    file: str
+
+
 class ImageGenReq(BaseModel):
-    mode: str = "local_diffusers"  # local_diffusers | comfyui | openai_image
+    mode: str = "cloud_api"  # cloud_api | dashscope_qwen | volcengine_seedream | gemini_banana | openai_compat | comfyui | local_diffusers | demo_mock
     prompt: str
     negative_prompt: str = ""
     model: str | None = None
     endpoint_url: str | None = None
-    steps: int = 4
-    size: int = 768
+    steps: int = 8
+    size: int = 1024
     auto_crop: bool = True
+    use_i2i: bool = False
+    source_ref_node_id: str | None = None
+    strength: float = 0.60
+    i2i_preset: str = ""
+    demo_preset: str = "ceramic_mug"
 
 
 class TripoRunReq(BaseModel):
@@ -256,6 +292,33 @@ class TripoRunReq(BaseModel):
     source_image_node_id: str | None = None
     model_version: str | None = None
     pbr: bool = True
+    quad: bool = False
+
+
+class TripoResumeReq(BaseModel):
+    task_id: str | None = None
+
+
+class DAGValidateReq(BaseModel):
+    graph: dict[str, Any] | None = None
+
+
+class DAGRunReq(BaseModel):
+    graph: dict[str, Any] | None = None
+    target_node_id: str | None = None
+    force_rerun: bool = False
+    allow_paid_tripo: bool = False
+    barrier_policy: str = "skip_failed"
+
+
+class DAGFanoutReq(BaseModel):
+    prompt_node_id: str
+    items: list[dict[str, Any]]
+    image_mode: str = "demo_mock"
+    mesh_mode: str = "demo_preset"
+    target_mujoco_node_id: str | None = None
+    barrier_policy: str = "skip_failed"
+    force_rerun: bool = False
 
 
 class BlenderProcessReq(BaseModel):
@@ -306,6 +369,8 @@ class ExportReq(BaseModel):
 async def api_env():
     env = await asyncio.to_thread(get_environment_status)
     env["demo_presets"] = [{"id": k, "label": v[0]} for k, v in PRESETS.items()]
+    env["provider_presets"] = PROVIDER_PRESETS
+    env["i2i_presets"] = I2I_PRESETS
     env["secrets"] = get_masked_secrets()
     return env
 
@@ -320,6 +385,28 @@ async def api_save_secrets(payload: dict[str, Any]):
     masked = save_secrets(payload)
     hub.log_sync("ok", "[Settings] Saved local API keys & endpoints to workspace/secrets.json")
     return masked
+
+
+@app.post("/api/secrets/test")
+async def api_test_secrets(req: SecretTestReq):
+    svc = (req.service or "").strip().lower()
+    if svc == "llm":
+        res = await test_llm_connection(req.overrides)
+    elif svc == "image":
+        res = await test_image_connection(req.overrides)
+    elif svc == "tripo":
+        res = await test_tripo_connection(req.overrides)
+    else:
+        raise HTTPException(status_code=400, detail=f"Unknown service: {req.service}")
+    hub.log_sync("ok" if res.get("ok") else "warn", f"[API Test:{svc}] {res.get('message')}")
+    return res
+
+
+@app.post("/api/secrets/models")
+async def api_fetch_models(req: SecretTestReq):
+    res = await fetch_llm_models(req.overrides)
+    hub.log_sync("ok" if res.get("ok") else "warn", f"[Models] {res.get('message')}")
+    return res
 
 
 # ---------- Projects & Graph ----------
@@ -470,25 +557,71 @@ async def api_set_inbox_target(job_id: str, node_id: str):
     return {"ok": True, "target": active_inbox_target}
 
 
-# ---------- Node 01: DeepSeek Prompt Optimizer ----------
+# ---------- Node 01: Prompt Optimizer & Scene Decomposer ----------
 
 @app.post("/api/jobs/{job_id}/nodes/{node_id}/prompt/optimize")
 async def api_node_prompt_optimize(job_id: str, node_id: str, req: PromptOptimizeReq):
     hub.log_sync("info", f"[{node_id}] Calling LLM API to optimize prompt...", job_id, node_id)
     try:
-        res = await optimize_prompt_with_llm(req.idea, req.multiview, req.style_hint, req.transparent_bg)
+        res = await optimize_prompt_with_llm(
+            req.idea,
+            req.multiview,
+            req.style_hint,
+            req.transparent_bg,
+            model_override=req.model,
+            log=lambda l, m: hub.log_sync(l, f"[{node_id}] {m}", job_id, node_id),
+        )
     except Exception as exc:
         hub.log_sync("error", f"[{node_id}] {exc}", job_id, node_id)
         raise HTTPException(status_code=400, detail=str(exc))
 
+    prev = store.load_node_state(job_id, node_id)
     st = {
+        **prev,
         "kind": "prompt",
+        "mode": "single",
         "idea": req.idea,
         "multiview": req.multiview,
         **res,
     }
     store.save_node_state(job_id, node_id, st)
-    hub.log_sync("ok", f"[{node_id}] Prompt optimized via {res['provider']}", job_id, node_id)
+    hub.log_sync("ok", f"[{node_id}] Prompt optimized via {res['provider']} ({res.get('latency_ms', 0)}ms)", job_id, node_id)
+    await hub.broadcast({"type": "node_updated", "job_id": job_id, "node_id": node_id, "state": st})
+    return st
+
+
+@app.post("/api/jobs/{job_id}/nodes/{node_id}/prompt/decompose")
+async def api_node_prompt_decompose(job_id: str, node_id: str, req: PromptDecomposeReq):
+    hub.log_sync(
+        "info",
+        f"[{node_id}] {'Offline Demo' if req.demo else 'LLM'} scene decomposition ({req.max_objects} objects)...",
+        job_id,
+        node_id,
+    )
+    try:
+        res = await decompose_scene_with_llm(
+            req.scene_idea,
+            max_objects=req.max_objects,
+            style_hint=req.style_hint,
+            transparent_bg=req.transparent_bg,
+            demo=req.demo,
+            model_override=req.model,
+            log=lambda l, m: hub.log_sync(l, f"[{node_id}] {m}", job_id, node_id),
+        )
+    except Exception as exc:
+        hub.log_sync("error", f"[{node_id}] {exc}", job_id, node_id)
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    prev = store.load_node_state(job_id, node_id)
+    st = {
+        **prev,
+        "kind": "prompt",
+        "mode": "scene",
+        "idea": req.scene_idea,
+        **res,
+    }
+    store.save_node_state(job_id, node_id, st)
+    hub.log_sync("ok", f"[{node_id}] Scene decomposed into {len(res.get('scene_items') or [])} objects.", job_id, node_id)
     await hub.broadcast({"type": "node_updated", "job_id": job_id, "node_id": node_id, "state": st})
     return st
 
@@ -498,16 +631,27 @@ async def api_node_prompt_save(job_id: str, node_id: str, req: PromptSaveReq):
     st = store.load_node_state(job_id, node_id)
     st.update({
         "kind": "prompt",
+        "mode": req.mode,
         "idea": req.idea,
         "positive_prompt": req.positive_prompt,
         "negative_prompt": req.negative_prompt,
         "multiview": req.multiview,
     })
+    if req.scene_summary:
+        st["scene_summary"] = req.scene_summary
+    if req.scene_items is not None:
+        st["scene_items"] = req.scene_items
     store.save_node_state(job_id, node_id, st)
     return st
 
 
-# ---------- Node 02: Multi-Source Image Node ----------
+# ---------- Node 02: Multi-Source Image Node (T2I + I2I + History) ----------
+
+def _push_image_history(st: dict[str, Any], file_name: str, url: str, source: str, ts: str) -> list[dict[str, Any]]:
+    hist = [h for h in (st.get("history") or []) if h.get("file") != file_name]
+    hist.insert(0, {"file": file_name, "url": url, "source": source, "ts": ts})
+    return hist[:8]
+
 
 @app.post("/api/jobs/{job_id}/nodes/{node_id}/image/paste")
 async def api_node_image_paste(job_id: str, node_id: str, req: ImagePasteReq):
@@ -523,13 +667,17 @@ async def api_node_image_paste(job_id: str, node_id: str, req: ImagePasteReq):
         final_path = ndir / f"prepared_{ts}.png"
         await asyncio.to_thread(prepare_image_for_3d, raw_path, final_path)
 
+    prev = store.load_node_state(job_id, node_id)
+    url = store.file_url(job_id, final_path)
     st = {
+        **prev,
         "kind": "image",
         "source": "banana_paste",
         "raw_file": raw_path.name,
         "image_file": final_path.name,
-        "image_url": store.file_url(job_id, final_path),
+        "image_url": url,
         "raw_url": store.file_url(job_id, raw_path),
+        "history": _push_image_history(prev, final_path.name, url, "banana_paste", ts),
     }
     store.save_node_state(job_id, node_id, st)
     hub.log_sync("ok", f"[{node_id}] Saved pasted image ({final_path.name})", job_id, node_id)
@@ -549,13 +697,17 @@ async def api_node_image_upload(job_id: str, node_id: str, file: UploadFile = Fi
         final_path = ndir / f"prepared_{ts}.png"
         await asyncio.to_thread(prepare_image_for_3d, raw_path, final_path)
 
+    prev = store.load_node_state(job_id, node_id)
+    url = store.file_url(job_id, final_path)
     st = {
+        **prev,
         "kind": "image",
         "source": "upload",
         "raw_file": raw_path.name,
         "image_file": final_path.name,
-        "image_url": store.file_url(job_id, final_path),
+        "image_url": url,
         "raw_url": store.file_url(job_id, raw_path),
+        "history": _push_image_history(prev, final_path.name, url, "upload", ts),
     }
     store.save_node_state(job_id, node_id, st)
     hub.log_sync("ok", f"[{node_id}] Uploaded image ({raw_path.name})", job_id, node_id)
@@ -563,32 +715,118 @@ async def api_node_image_upload(job_id: str, node_id: str, file: UploadFile = Fi
     return st
 
 
+@app.post("/api/jobs/{job_id}/nodes/{node_id}/image/ref-upload")
+async def api_node_image_ref_upload(job_id: str, node_id: str, file: UploadFile = File(...)):
+    ndir = store.node_dir(job_id, node_id)
+    ts = datetime.now().strftime("%H%M%S")
+    ref_path = ndir / f"ref_{ts}_{Path(file.filename or 'ref.png').name}"
+    ref_path.write_bytes(await file.read())
+    st = store.load_node_state(job_id, node_id)
+    st.update({
+        "kind": "image",
+        "ref_image_file": ref_path.name,
+        "ref_image_url": store.file_url(job_id, ref_path),
+    })
+    store.save_node_state(job_id, node_id, st)
+    hub.log_sync("ok", f"[{node_id}] Uploaded I2I reference image ({ref_path.name})", job_id, node_id)
+    await hub.broadcast({"type": "node_updated", "job_id": job_id, "node_id": node_id, "state": st})
+    return st
+
+
+@app.post("/api/jobs/{job_id}/nodes/{node_id}/image/ref-paste")
+async def api_node_image_ref_paste(job_id: str, node_id: str, req: ImagePasteReq):
+    ndir = store.node_dir(job_id, node_id)
+    b64 = req.data_url.split(",", 1)[1] if "," in req.data_url else req.data_url
+    ts = datetime.now().strftime("%H%M%S")
+    ref_path = ndir / f"ref_{ts}.png"
+    ref_path.write_bytes(base64.b64decode(b64))
+    st = store.load_node_state(job_id, node_id)
+    st.update({
+        "kind": "image",
+        "ref_image_file": ref_path.name,
+        "ref_image_url": store.file_url(job_id, ref_path),
+    })
+    store.save_node_state(job_id, node_id, st)
+    await hub.broadcast({"type": "node_updated", "job_id": job_id, "node_id": node_id, "state": st})
+    return st
+
+
+@app.post("/api/jobs/{job_id}/nodes/{node_id}/image/ref-clear")
+async def api_node_image_ref_clear(job_id: str, node_id: str):
+    st = store.load_node_state(job_id, node_id)
+    st.pop("ref_image_file", None)
+    st.pop("ref_image_url", None)
+    store.save_node_state(job_id, node_id, st)
+    await hub.broadcast({"type": "node_updated", "job_id": job_id, "node_id": node_id, "state": st})
+    return st
+
+
+@app.post("/api/jobs/{job_id}/nodes/{node_id}/image/select-history")
+async def api_node_image_select_history(job_id: str, node_id: str, req: ImageHistorySelectReq):
+    ndir = store.node_dir(job_id, node_id)
+    target = ndir / Path(req.file).name
+    if not target.exists():
+        raise HTTPException(status_code=404, detail=f"历史图片不存在: {req.file}")
+    st = store.load_node_state(job_id, node_id)
+    st["image_file"] = target.name
+    st["image_url"] = store.file_url(job_id, target)
+    store.save_node_state(job_id, node_id, st)
+    await hub.broadcast({"type": "node_updated", "job_id": job_id, "node_id": node_id, "state": st})
+    return st
+
+
 @app.post("/api/jobs/{job_id}/nodes/{node_id}/image/generate")
 async def api_node_image_generate(job_id: str, node_id: str, req: ImageGenReq):
-    # Free 8GB VRAM from any active WSL2 Warp stream before local GPU image generation!
-    await stop_all_gpu_streams("freeing RTX 4060 VRAM for local image generation")
+    if req.mode in ("local_diffusers", "comfyui"):
+        await stop_all_gpu_streams("freeing RTX 4060 VRAM for local image generation")
 
     ndir = store.node_dir(job_id, node_id)
+    prev = store.load_node_state(job_id, node_id)
+    ref_path: Path | None = None
+    if req.use_i2i:
+        if req.source_ref_node_id:
+            rst = store.load_node_state(job_id, req.source_ref_node_id)
+            if rst.get("image_file"):
+                cand = store.node_dir(job_id, req.source_ref_node_id) / rst["image_file"]
+                if cand.exists():
+                    ref_path = cand
+        if ref_path is None and prev.get("ref_image_file"):
+            cand = ndir / prev["ref_image_file"]
+            if cand.exists():
+                ref_path = cand
+        if ref_path is None and prev.get("image_file"):
+            cand = ndir / prev["image_file"]
+            if cand.exists():
+                ref_path = cand
+        if ref_path is None:
+            raise HTTPException(status_code=400, detail="图生图模式需要先上传参考图，或将上游图片节点连入 Ref Image 端口。")
+
+    final_prompt = req.prompt.strip()
+    if req.use_i2i and req.i2i_preset:
+        preset_map = {p["id"]: p for p in I2I_PRESETS}
+        p_info = preset_map.get(req.i2i_preset)
+        if p_info:
+            final_prompt = f"{final_prompt}. {p_info['suffix']}".strip(". ")
+
     ts = datetime.now().strftime("%H%M%S")
     raw_path = ndir / f"gen_{req.mode}_{ts}.png"
     log = lambda lvl, msg: hub.log_sync(lvl, msg, job_id, node_id)
 
     try:
-        if req.mode == "comfyui":
-            info = await generate_via_comfyui(
-                req.prompt, req.negative_prompt, raw_path,
-                comfy_url=req.endpoint_url, ckpt_name=req.model, steps=req.steps, size=req.size, log=log
-            )
-        elif req.mode == "openai_image":
-            info = await generate_via_openai_image_api(
-                req.prompt, raw_path,
-                base_url=req.endpoint_url, model=req.model, size=req.size, log=log
-            )
-        else:
-            info = await generate_via_local_diffusers(
-                req.prompt, req.negative_prompt, raw_path,
-                model_id=req.model, steps=req.steps, size=req.size, log=log
-            )
+        info = await generate_image_unified(
+            req.mode,
+            final_prompt,
+            raw_path,
+            negative_prompt=req.negative_prompt,
+            ref_image_path=ref_path,
+            strength=req.strength,
+            model=req.model,
+            endpoint_url=req.endpoint_url,
+            steps=req.steps,
+            size=req.size,
+            demo_preset=req.demo_preset,
+            log=log,
+        )
     except Exception as exc:
         hub.log_sync("error", f"[{node_id}] {exc}", job_id, node_id)
         raise HTTPException(status_code=400, detail=str(exc))
@@ -598,21 +836,24 @@ async def api_node_image_generate(job_id: str, node_id: str, req: ImageGenReq):
         final_path = ndir / f"prepared_{ts}.png"
         await asyncio.to_thread(prepare_image_for_3d, raw_path, final_path)
 
+    url = store.file_url(job_id, final_path)
     st = {
+        **prev,
         "kind": "image",
-        "source": req.mode,
+        "source": info.get("mode", req.mode),
         "meta": info,
         "raw_file": raw_path.name,
         "image_file": final_path.name,
-        "image_url": store.file_url(job_id, final_path),
+        "image_url": url,
         "raw_url": store.file_url(job_id, raw_path),
+        "history": _push_image_history(prev, final_path.name, url, info.get("mode", req.mode), ts),
     }
     store.save_node_state(job_id, node_id, st)
     await hub.broadcast({"type": "node_updated", "job_id": job_id, "node_id": node_id, "state": st})
     return st
 
 
-# ---------- Node 03: Tripo 3D (Real v3 API / Demo Preset / Local Upload) ----------
+# ---------- Node 03: Tripo 3D (Real v3 API / Resume / Demo Preset / Local Upload) ----------
 
 @app.post("/api/jobs/{job_id}/nodes/{node_id}/tripo/run")
 async def api_node_tripo_run(job_id: str, node_id: str, req: TripoRunReq):
@@ -633,9 +874,20 @@ async def api_node_tripo_run(job_id: str, node_id: str, req: TripoRunReq):
             hub.log_sync("info", f"[{node_id}] {msg}", job_id, node_id)
             hub.send_sync({"type": "node_progress", "job_id": job_id, "node_id": node_id, "progress": pct, "message": msg})
 
+        def on_tid(tid: str) -> None:
+            cur = store.load_node_state(job_id, node_id)
+            cur["pending_task_id"] = tid
+            store.save_node_state(job_id, node_id, cur)
+
         try:
             res = await generate_glb_via_tripo_v3(
-                img_path, out_glb, model_version=req.model_version, pbr=req.pbr, on_progress=on_prog
+                img_path,
+                out_glb,
+                model_version=req.model_version,
+                pbr=req.pbr,
+                quad=req.quad,
+                on_progress=on_prog,
+                on_task_created=on_tid,
             )
         except Exception as exc:
             hub.log_sync("error", f"[{node_id}] {exc}", job_id, node_id)
@@ -646,6 +898,8 @@ async def api_node_tripo_run(job_id: str, node_id: str, req: TripoRunReq):
             "provider": "tripo_v3",
             "label": f"Tripo ({res['task_id'][:8]})",
             "task_id": res["task_id"],
+            "pending_task_id": None,
+            "model": res["model"],
             "mesh_file": out_glb.name,
             "mesh_url": store.file_url(job_id, out_glb),
             "bytes": res["bytes"],
@@ -673,6 +927,107 @@ async def api_node_tripo_run(job_id: str, node_id: str, req: TripoRunReq):
     hub.log_sync("ok", f"[{node_id}] Generated demo mesh: {info['label']} ({info['triangles']} tris)", job_id, node_id)
     await hub.broadcast({"type": "node_updated", "job_id": job_id, "node_id": node_id, "state": st})
     return st
+
+
+@app.post("/api/jobs/{job_id}/nodes/{node_id}/tripo/resume")
+async def api_node_tripo_resume(job_id: str, node_id: str, req: TripoResumeReq):
+    cur = store.load_node_state(job_id, node_id)
+    tid = (req.task_id or cur.get("pending_task_id") or cur.get("task_id") or "").strip()
+    if not tid:
+        raise HTTPException(status_code=400, detail="没有可断点续拉的 Tripo task_id。")
+
+    ndir = store.node_dir(job_id, node_id)
+    ts = datetime.now().strftime("%H%M%S")
+    out_glb = ndir / f"tripo_resume_{ts}.glb"
+
+    def on_prog(pct: int, msg: str) -> None:
+        hub.log_sync("info", f"[{node_id}] {msg}", job_id, node_id)
+        hub.send_sync({"type": "node_progress", "job_id": job_id, "node_id": node_id, "progress": pct, "message": msg})
+
+    try:
+        res = await resume_tripo_v3_task(tid, out_glb, on_progress=on_prog)
+    except Exception as exc:
+        hub.log_sync("error", f"[{node_id}] Resume failed: {exc}", job_id, node_id)
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    st = {
+        "kind": "mesh",
+        "provider": "tripo_v3",
+        "label": f"Tripo ({tid[:8]})",
+        "task_id": tid,
+        "pending_task_id": None,
+        "mesh_file": out_glb.name,
+        "mesh_url": store.file_url(job_id, out_glb),
+        "bytes": res["bytes"],
+    }
+    store.save_node_state(job_id, node_id, st)
+    await hub.broadcast({"type": "node_updated", "job_id": job_id, "node_id": node_id, "state": st})
+    return st
+
+
+# ---------- DAG Engine Endpoints (Validate / Topological Run / Dynamic Fan-Out / Cancel) ----------
+
+@app.post("/api/jobs/{job_id}/dag/validate")
+async def api_dag_validate(job_id: str, req: DAGValidateReq):
+    g_raw = req.graph or store.load_graph(job_id)
+    if not g_raw:
+        raise HTTPException(status_code=400, detail="当前项目尚未保存图结构。")
+    try:
+        dag = DAGGraph.from_dict(g_raw)
+        levels = dag.topological_levels()
+    except CycleDetectedError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"ok": True, "levels": levels, "total_nodes": sum(len(lv) for lv in levels)}
+
+
+@app.post("/api/jobs/{job_id}/dag/run")
+async def api_dag_run(job_id: str, req: DAGRunReq):
+    g_raw = req.graph or store.load_graph(job_id)
+    if not g_raw:
+        raise HTTPException(status_code=400, detail="当前项目尚未保存图结构。")
+    if req.graph:
+        store.save_graph(job_id, req.graph)
+    try:
+        return await dag_runner.run_graph(
+            job_id,
+            g_raw,
+            target_node_id=req.target_node_id,
+            force_rerun=req.force_rerun,
+            allow_paid_tripo=req.allow_paid_tripo,
+            barrier_policy=req.barrier_policy,
+        )
+    except CycleDetectedError as exc:
+        hub.log_sync("error", f"[DAG] {exc}", job_id, None)
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        hub.log_sync("error", f"[DAG] {exc}", job_id, None)
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/jobs/{job_id}/dag/fanout")
+async def api_dag_fanout(job_id: str, req: DAGFanoutReq):
+    try:
+        return await dag_runner.run_scene_fanout(
+            job_id,
+            req.prompt_node_id,
+            req.items,
+            image_mode=req.image_mode,
+            mesh_mode=req.mesh_mode,
+            target_mujoco_node_id=req.target_mujoco_node_id,
+            barrier_policy=req.barrier_policy,
+            force_rerun=req.force_rerun,
+        )
+    except Exception as exc:
+        hub.log_sync("error", f"[Fan-Out] {exc}", job_id, req.prompt_node_id)
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/jobs/{job_id}/dag/cancel")
+async def api_dag_cancel(job_id: str):
+    cancelled = dag_runner.cancel(job_id)
+    if cancelled:
+        hub.log_sync("warn", "[DAG] Cancellation signal sent.", job_id, None)
+    return {"ok": True, "cancelled": cancelled}
 
 
 @app.post("/api/jobs/{job_id}/nodes/{node_id}/tripo/upload")
@@ -862,6 +1217,11 @@ async def api_node_open_viewer(job_id: str, node_id: str, target: str = "win"):
 
 @app.post("/api/jobs/{job_id}/nodes/{node_id}/mujoco/studio/start")
 async def api_start_mujoco_studio(job_id: str, node_id: str, target: str = "win"):
+    async with studio_start_lock:
+        return await _start_mujoco_studio_locked(job_id, node_id, target)
+
+
+async def _start_mujoco_studio_locked(job_id: str, node_id: str, target: str = "win"):
     xml_path = store.node_dir(job_id, node_id) / "model.xml"
     if not xml_path.exists():
         raise HTTPException(status_code=400, detail="Scene model.xml not built yet. Rebuild Scene first.")
@@ -948,7 +1308,10 @@ async def _proxy_studio_http(upstream_path: str, request: Request) -> Response:
     qs = f"?{request.url.query}" if request.url.query else ""
     url = f"http://127.0.0.1:{STUDIO_PORT}{upstream_path}{qs}"
     client = get_studio_http_client()
-    resp = await client.get(url)
+    try:
+        resp = await client.get(url)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=503, detail=f"MuJoCo Studio upstream restarting: {exc}")
     ct = resp.headers.get("content-type", "application/octet-stream")
     headers = {}
     if "cache-control" in resp.headers:

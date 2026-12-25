@@ -10,6 +10,8 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from PIL import Image
+
 
 def _safe_prefix(text: str) -> str:
     s = re.sub(r"[^a-zA-Z0-9_]+", "_", text).strip("_").lower()
@@ -66,7 +68,12 @@ def build_multi_object_mjcf(
         albedo_src = blender_dir / "albedo.png"
         if albedo_src.exists():
             alb_fname = f"{prefix}_albedo.png"
-            shutil.copy2(albedo_src, assets_dir / alb_fname)
+            alb_dst = assets_dir / alb_fname
+            try:
+                with Image.open(albedo_src) as im:
+                    im.convert("RGB").save(alb_dst, format="PNG")
+            except Exception:
+                shutil.copy2(albedo_src, alb_dst)
             asset_xml_lines.append(f'    <texture name="{prefix}_tex" type="2d" file="{alb_fname}"/>')
             asset_xml_lines.append(
                 f'    <material name="{prefix}_mat" texture="{prefix}_tex" specular="0.35" shininess="0.4" reflectance="0.05"/>'

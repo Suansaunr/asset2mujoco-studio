@@ -1,8 +1,8 @@
-# Asset2MuJoCo Studio (`v0.2`)
+# Asset2MuJoCo Studio (`v0.3`)
 
 An infinite-canvas, Blender Geometry Nodes–style web pipeline for turning **prompts / images / raw 3D meshes** into **simulation-ready MuJoCo 4.2 multi-object scenes** — integrating **DeepSeek Prompt Optimization**, **Multi-source Image Generation**, **Tripo3D v3**, **Headless Blender 5.2 normalization**, **CoACD convex decomposition**, **Official MuJoCo Studio** live inspection, and **WSL2 MuJoCo-Warp (CUDA)** parallel drop verification.
 
-> **Status**: Active personal engineering project (`v0.2`). Built for rapid 3D simulation asset curation, non-convex collision verification, and dual-side Windows + WSL2 MuJoCo asset deployment.
+> **Status**: Active personal engineering project (`v0.3`). Built for rapid 3D simulation asset curation, multi-provider AI generation, DAG concurrency orchestration, non-convex collision verification, and dual-side Windows + WSL2 MuJoCo asset deployment.
 
 ---
 
@@ -87,15 +87,24 @@ banana-tripo-mujoco-studio/
 │   │   ├── demo_assets.py          # Procedural non-convex GLB generators for offline testing
 │   │   ├── mesh_processor.py       # Blender subprocess orchestration + CoACD convex decomposition
 │   │   └── mjcf_builder.py         # Single- & multi-object MuJoCo XML generator
+│   ├── engine/
+│   │   ├── dag.py                  # Kahn topological sort, wave grouping & cycle detection
+│   │   ├── scheduler.py            # Heterogeneous asyncio.Semaphore pools (API / CPU / GPU)
+│   │   ├── cache.py                # Chained SHA-256 content-hash vertical & horizontal cache
+│   │   └── runner.py               # Graph-wide DAG runner & Dynamic Scene Fan-Out / Barrier Join
 │   ├── providers/
-│   │   ├── prompt_provider.py      # DeepSeek / OpenAI-compatible prompt optimization
-│   │   ├── image_provider.py       # Local Diffusers / ComfyUI / OpenAI Image / auto square-pad
-│   │   └── tripo_provider.py       # Tripo3D v3 async upload / generation / polling
+│   │   ├── http_client.py          # Unified retry/backoff & local proxy-bypass HTTP gateway
+│   │   ├── connectivity.py         # Zero-cost API credential, balance & live /models testers
+│   │   ├── prompt_provider.py      # DeepSeek / DashScope Qwen prompt optimizer & scene decomposer
+│   │   ├── image_provider.py       # Unified T2I/I2I adapter (Qwen / Seedream / Gemini / ComfyUI / Diffusers)
+│   │   └── tripo_provider.py       # Hardened Tripo3D v3 client (H/P series, multiview & task resume)
 │   └── workers/
-│       ├── local_img_worker.py     # Isolated VRAM-releasing Diffusers worker
+│       ├── local_img_worker.py     # Isolated VRAM-releasing Diffusers T2I & I2I worker
 │       ├── mujoco_win_worker.py    # Windows MuJoCo 4.2 verify / live WS / Native GL render worker
 │       ├── mujoco_wsl_worker.py    # WSL2 MuJoCo-Warp CUDA parallel rollout worker
-│       └── mujoco_studio_worker.py # Official DeepMind mujoco-studio launcher wrapper
+│       └── mujoco_studio_worker.py # Official DeepMind mujoco-studio launcher (with StepControl + App UI)
+├── tests/
+│   └── test_dag_engine.py          # Unit tests for DAG topology, cycle detection, resource pools & cache
 ├── frontend/
 │   ├── index.html                  # Studio shell & API Keys modal
 │   ├── styles/blender.css          # Blender-inspired dark UI theme
@@ -173,14 +182,15 @@ Click **`API Keys`** in the top toolbar to optionally configure DeepSeek, Tripo3
 
 - [x] **v0.1**: Core single-object pipeline (Image → Tripo / Demo GLB → Headless Blender 5.2 → CoACD → MuJoCo 4.2 preview & WSL2 Warp verification).
 - [x] **v0.2**: Infinite node canvas with true multi-object DAG composition, 3-mode MuJoCo viewer (Three.js / Native OpenGL / Embedded Official MuJoCo Studio), DeepSeek + Tripo v3 real API integration, dual-side export, and `.env` externalization.
-- [ ] **v0.3 — Production DAG Engine & Caching**:
-  - Topological sort + cycle detection (`Kahn's algorithm`) for batch graph execution.
-  - Heterogeneous resource concurrency pools (API rate-limited pool, CPU-bound CoACD pool, GPU VRAM mutex pool).
-  - Dynamic fan-out / barrier join nodes and content-hash incremental disk caching (skip unchanged upstream nodes & untouched objects).
-- [ ] **v0.4 — Articulated Assets, Multi-Format Export & Agentic QA**:
-  - Articulated joint / grasp-site / semantic tag authoring (hinge / slide joints, axis limits, damping).
-  - Unified multi-simulator export: **MJCF** + **URDF** + **OpenUSD (`.usda`)** with `UsdPhysics` schemas.
-  - Closed-loop Agentic QA (`Verify → Diagnose → Auto-Fix` for penetration, NaN instability, excessive hull counts, and pose drift) + `pytest` regression suite.
+- [x] **v0.3 — Production DAG Engine, Multi-Provider T2I/I2I & Caching**:
+  - Kahn topological sort + cycle detection + live resource pool telemetry (`API(4) / CPU(2) / GPU(1)`).
+  - Dynamic Scene Fan-Out (`01 · Scene Decompose`) & Barrier Join (`skip_failed` / `fail_fast`) with vertical + horizontal SHA-256 content-hash caching.
+  - Unified API gateway with exponential backoff, zero-cost credential testing & live `/models` discovery, Alibaba DashScope Qwen / DeepSeek / Volcengine Seedream / Gemini / Tripo3D v3 (H/P series + task resume), true PNG albedo normalization & 35k-tri auto-decimation guard, plus live Official MuJoCo Studio physics stepping (`StepControl` + `SimHistory` + `App`).
+  - Unit test suite (`python -m unittest discover -s tests`).
+- [ ] **v0.4 — Asset QC Gate, Interactive 3D Gizmos & Multi-Format Export**:
+  - `04.5 · Asset QC Gate`: automated watertightness, manifold/debris, polygon/texture/scale & MuJoCo penetration checks with closed-loop `Auto-Fix`.
+  - Blender/UE-style 3D `TransformControls` gizmo placement + collision-free tabletop layout solver & Domain Randomization.
+  - Articulated joint / grasp-site authoring + unified **MJCF / URDF / OpenUSD (`.usda`)** export.
 
 ---
 

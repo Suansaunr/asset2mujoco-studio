@@ -20,6 +20,10 @@ export const API = {
   getEnv: () => apiJson("/api/env"),
   getSecrets: () => apiJson("/api/secrets"),
   saveSecrets: (payload) => apiJson("/api/secrets", { method: "POST", body: JSON.stringify(payload) }),
+  testSecrets: (service, overrides = null) =>
+    apiJson("/api/secrets/test", { method: "POST", body: JSON.stringify({ service, overrides }) }),
+  fetchLlmModels: (overrides = null) =>
+    apiJson("/api/secrets/models", { method: "POST", body: JSON.stringify({ service: "llm", overrides }) }),
 
   listJobs: () => apiJson("/api/jobs"),
   bootstrapDemo: () => apiJson("/api/jobs/bootstrap-demo", { method: "POST" }),
@@ -28,13 +32,15 @@ export const API = {
   saveGraph: (jobId, graph) => apiJson(`/api/jobs/${enc(jobId)}/graph`, { method: "POST", body: JSON.stringify(graph) }),
   setInboxTarget: (jobId, nodeId) => apiJson(`/api/jobs/${enc(jobId)}/inbox-target/${enc(nodeId)}`, { method: "POST" }),
 
-  // Node 01: DeepSeek Prompt Optimizer
+  // Node 01: Prompt Optimizer & Scene Decomposer
   optimizePrompt: (jobId, nodeId, payload) =>
     apiJson(`/api/jobs/${enc(jobId)}/nodes/${enc(nodeId)}/prompt/optimize`, { method: "POST", body: JSON.stringify(payload) }),
+  decomposePrompt: (jobId, nodeId, payload) =>
+    apiJson(`/api/jobs/${enc(jobId)}/nodes/${enc(nodeId)}/prompt/decompose`, { method: "POST", body: JSON.stringify(payload) }),
   savePrompt: (jobId, nodeId, payload) =>
     apiJson(`/api/jobs/${enc(jobId)}/nodes/${enc(nodeId)}/prompt/save`, { method: "POST", body: JSON.stringify(payload) }),
 
-  // Node 02: Multi-Source Image
+  // Node 02: Multi-Source Image (T2I + I2I + History)
   pasteImage: (jobId, nodeId, dataUrl, filename = "banana.png", autoCrop = true) =>
     apiJson(`/api/jobs/${enc(jobId)}/nodes/${enc(nodeId)}/image/paste`, {
       method: "POST",
@@ -45,12 +51,23 @@ export const API = {
     fd.append("file", file);
     return apiJson(`/api/jobs/${enc(jobId)}/nodes/${enc(nodeId)}/image/upload?auto_crop=${autoCrop}`, { method: "POST", body: fd });
   },
+  uploadRefImage: (jobId, nodeId, file) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return apiJson(`/api/jobs/${enc(jobId)}/nodes/${enc(nodeId)}/image/ref-upload`, { method: "POST", body: fd });
+  },
+  clearRefImage: (jobId, nodeId) =>
+    apiJson(`/api/jobs/${enc(jobId)}/nodes/${enc(nodeId)}/image/ref-clear`, { method: "POST" }),
+  selectImageHistory: (jobId, nodeId, file) =>
+    apiJson(`/api/jobs/${enc(jobId)}/nodes/${enc(nodeId)}/image/select-history`, { method: "POST", body: JSON.stringify({ file }) }),
   generateImage: (jobId, nodeId, payload) =>
     apiJson(`/api/jobs/${enc(jobId)}/nodes/${enc(nodeId)}/image/generate`, { method: "POST", body: JSON.stringify(payload) }),
 
-  // Node 03: Tripo 3D / Local Mesh
+  // Node 03: Tripo 3D / Local Mesh / Resume
   runTripo: (jobId, nodeId, payload) =>
     apiJson(`/api/jobs/${enc(jobId)}/nodes/${enc(nodeId)}/tripo/run`, { method: "POST", body: JSON.stringify(payload) }),
+  resumeTripo: (jobId, nodeId, taskId = null) =>
+    apiJson(`/api/jobs/${enc(jobId)}/nodes/${enc(nodeId)}/tripo/resume`, { method: "POST", body: JSON.stringify({ task_id: taskId }) }),
   uploadMesh: (jobId, nodeId, file) => {
     const fd = new FormData();
     fd.append("file", file);
@@ -81,6 +98,16 @@ export const API = {
   exportScene: (jobId, nodeId, payload) =>
     apiJson(`/api/jobs/${enc(jobId)}/nodes/${enc(nodeId)}/export`, { method: "POST", body: JSON.stringify(payload) }),
   zipUrl: (jobId, mujocoNodeId) => `/api/jobs/${enc(jobId)}/nodes/${enc(mujocoNodeId)}/export/zip`,
+
+  // DAG Engine (Validate / Topological Run / Dynamic Fan-Out / Cancel)
+  validateDag: (jobId, graph) =>
+    apiJson(`/api/jobs/${enc(jobId)}/dag/validate`, { method: "POST", body: JSON.stringify({ graph }) }),
+  runDag: (jobId, payload) =>
+    apiJson(`/api/jobs/${enc(jobId)}/dag/run`, { method: "POST", body: JSON.stringify(payload) }),
+  runSceneFanout: (jobId, payload) =>
+    apiJson(`/api/jobs/${enc(jobId)}/dag/fanout`, { method: "POST", body: JSON.stringify(payload) }),
+  cancelDag: (jobId) =>
+    apiJson(`/api/jobs/${enc(jobId)}/dag/cancel`, { method: "POST" }),
 };
 
 export function connectEventSocket(onMessage) {

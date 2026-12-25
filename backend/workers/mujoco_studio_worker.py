@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+from mujoco.studio import app as studio_app
 from mujoco.studio import launch_web
 from mujoco.studio import viewer_protocol
 
@@ -26,7 +27,12 @@ def main() -> None:
         open_browser=False,
         hot_reload="model",
     )
-    launch_web.run(config=cfg, model_path=str(xml_path))
+    # Include official App UI + SIM_PLUGINS (StepControl + SimHistory) for real gravity, stepping & controls!
+    launch_web.run(
+        config=cfg,
+        model_path=str(xml_path),
+        plugins=[studio_app.App(), *studio_app.SIM_PLUGINS],
+    )
 
 
 if __name__ == "__main__":

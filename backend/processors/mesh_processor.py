@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Callable
 
 import numpy as np
+from PIL import Image
 import trimesh
 
 from ..config import BACKEND_DIR, detect_blender
@@ -17,6 +18,28 @@ LogFn = Callable[[str, str], None]
 
 def _noop_log(level: str, msg: str) -> None:
     pass
+
+
+def normalize_png_for_mujoco(png_path: Path, log: LogFn = _noop_log, max_dim: int = 2048) -> bool:
+    """Guarantees an extracted texture is a genuine 8-bit PNG (MuJoCo lodepng rejects JPEG/WebP bytes named .png)."""
+    if not png_path.exists() or png_path.stat().st_size == 0:
+        return False
+    try:
+        with Image.open(png_path) as im:
+            im = im.convert("RGB")
+            if max(im.size) > max_dim:
+                im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            tmp = png_path.with_suffix(".tmp.png")
+            im.save(tmp, format="PNG")
+        tmp.replace(png_path)
+        return True
+    except Exception as exc:
+        log("warn", f"Failed to normalize albedo PNG ({exc}); removing corrupt texture so MuJoCo still loads.")
+        try:
+            png_path.unlink()
+        except Exception:
+            pass
+        return False
 
 
 def _extract_texture_from_trimesh(mesh: trimesh.Trimesh, out_png: Path) -> bool:
@@ -193,6 +216,13 @@ def process_mesh_stage(input_mesh: Path, out_dir: Path, cfg: dict, log: LogFn = 
 
     if stats is None:
         stats = _run_trimesh_fallback(input_mesh, out_dir, cfg, log)
+
+    # Guarantee genuine 8-bit PNG signature (Tripo GLBs often embed JPEG/WebP textures!)
+    albedo_path = out_dir / "albedo.png"
+    if albedo_path.exists():
+        stats["has_texture"] = normalize_png_for_mujoco(albedo_path, log)
+    else:
+        stats["has_texture"] = False
 
     visual_obj = out_dir / "visual.obj"
     collisions_dir = out_dir / "collisions"
